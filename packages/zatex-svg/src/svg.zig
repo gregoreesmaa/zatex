@@ -674,9 +674,10 @@ fn shiftUnits(
             x_units = stepPen(x_units, e.adv, run);
         }
     }
+    const max_u32: i64 = std.math.maxInt(u32);
     return .{
-        .left = if (left < 0) @intCast(-left) else 0,
-        .right = if (edge > @as(i64, width)) @intCast(edge - @as(i64, width)) else 0,
+        .left = if (left < 0) @intCast(@min(-left, max_u32)) else 0,
+        .right = if (edge > @as(i64, width)) @intCast(@min(edge - @as(i64, width), max_u32)) else 0,
     };
 }
 
@@ -689,7 +690,7 @@ fn topShiftUnits(rules: []const zatex.ir.Rule) u32 {
     for (rules) |r| {
         if (r.y < top) top = r.y;
     }
-    return if (top < 0) @intCast(-top) else 0;
+    return if (top < 0) @intCast(@min(-@as(i64, top), @as(i64, std.math.maxInt(u32)))) else 0;
 }
 
 /// Bottom-overflow shift in layout units (>= 0): mirror of
@@ -700,7 +701,7 @@ fn bottomShiftUnits(rules: []const zatex.ir.Rule, box_h: i32) u32 {
         const edge: i64 = @as(i64, r.y) + @as(i64, r.h);
         if (edge > bot) bot = edge;
     }
-    return if (bot > box_h) @intCast(bot - box_h) else 0;
+    return if (bot > box_h) @intCast(@min(bot - @as(i64, box_h), @as(i64, std.math.maxInt(u32)))) else 0;
 }
 
 /// Shared stub seam for walker tests: one line seg `(0,0)->(500,700)`
@@ -1646,4 +1647,33 @@ test "goldens byte-match" {
         try std.testing.expect(std.mem.indexOf(u8, want, "/Users/") == null);
         try std.testing.expect(std.mem.indexOf(u8, want, "/home/") == null);
     }
+}
+
+test "shiftUnits, topShiftUnits, bottomShiftUnits clamp extreme i32 coordinates" {
+    const min_i32 = std.math.minInt(i32);
+    const max_i32 = std.math.maxInt(i32);
+    const max_u32 = std.math.maxInt(u32);
+
+    // topShiftUnits with minInt(i32) must not panic on negation.
+    const top_rules = [_]zatex.ir.Rule{.{ .x = 0, .y = min_i32, .w = 10, .h = 10 }};
+    try std.testing.expectEqual(@as(u32, 1) << 31, topShiftUnits(&top_rules));
+
+    // bottomShiftUnits with overflow past u32 max clamps to maxInt(u32).
+    const bot_rules = [_]zatex.ir.Rule{.{ .x = 0, .y = max_i32, .w = 10, .h = max_i32 }};
+    try std.testing.expectEqual(max_u32, bottomShiftUnits(&bot_rules, min_i32));
+
+    // shiftUnits with extreme right/left overhang clamps to maxInt(u32).
+    var cache = GlyphCache{};
+    var scratch: [8]cff.Seg = undefined;
+    const glyphs = [_]u16{'x'} ** 1100;
+    const runs = [_]zatex.ir.Run{.{
+        .font_id = 0,
+        .size_units = 65535,
+        .x = max_i32,
+        .baseline_y = 0,
+        .glyphs = &glyphs,
+        .x_scale = 65535,
+    }};
+    const sh = shiftUnits(stubOutlines(), &cache, &scratch, &runs, &.{}, 0);
+    try std.testing.expectEqual(max_u32, sh.right);
 }

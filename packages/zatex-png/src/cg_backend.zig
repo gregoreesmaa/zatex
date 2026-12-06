@@ -23,6 +23,7 @@ pub const Font = struct {
         defer cg.CFRelease(dp);
         const gf = cg.CGFontCreateWithDataProvider(dp);
         if (gf == null) return error.FontLoad;
+        errdefer cg.CFRelease(gf);
         const ctu = cg.CTFontCreateWithGraphicsFont(gf, @floatFromInt(upm), null, null);
         if (ctu == null) return error.FontLoad;
         return .{ .cgfont = gf, .ctunits = ctu, .upm = upm };

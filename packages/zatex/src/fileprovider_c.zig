@@ -106,6 +106,14 @@ export fn zatex_fp_load_bytes(bytes: ?[*]const u8, len: usize, code: ?*c_int) ca
     return openTakingOwnership(copy, code);
 }
 
+fn readFileErrCode(err: anyerror) Code {
+    return switch (err) {
+        error.StreamTooLong => .too_big,
+        error.OutOfMemory => .no_memory,
+        else => .io,
+    };
+}
+
 export fn zatex_fp_load_path(path: ?[*:0]const u8, code: ?*c_int) callconv(.c) ?*Handle {
     const p = path orelse {
         setCode(code, .bad_arg);
@@ -118,8 +126,8 @@ export fn zatex_fp_load_path(path: ?[*:0]const u8, code: ?*c_int) callconv(.c) ?
         std.mem.span(p),
         alloc,
         .limited(max_bytes + 1),
-    ) catch {
-        setCode(code, .io);
+    ) catch |err| {
+        setCode(code, readFileErrCode(err));
         return null;
     };
     if (bytes.len > max_bytes) {
@@ -137,7 +145,8 @@ fn handleOf(ctx: ?*const anyopaque) *const Handle {
 
 fn cGid(ctx: ?*const anyopaque, font: u16, cp: u32) callconv(.c) u16 {
     const h = handleOf(ctx);
-    const trunc: u21 = @truncate(cp);
+    if (cp > 0x10FFFF) return 0;
+    const trunc: u21 = @intCast(cp);
     return h.prov.glyphId(h.prov.ctx, font, trunc);
 }
 
@@ -464,4 +473,24 @@ test "null metrics and free are safe no-ops" {
     zatex_fp_free(null);
     var m: CMetrics = undefined;
     zatex_fp_metrics(null, &m);
+}
+
+test "cGid rejects codepoints above U+10FFFF and load_path maps StreamTooLong" {
+    try std.testing.expectEqual(Code.too_big, readFileErrCode(error.StreamTooLong));
+    try std.testing.expectEqual(Code.no_memory, readFileErrCode(error.OutOfMemory));
+    try std.testing.expectEqual(Code.io, readFileErrCode(error.FileNotFound));
+
+    const bytes = try loadFixture(lm_path);
+    defer std.testing.allocator.free(bytes);
+    const h = zatex_fp_load_bytes(bytes.ptr, bytes.len, null) orelse {
+        std.debug.panic("load failed", .{});
+    };
+    defer zatex_fp_free(h);
+    var m: CMetrics = undefined;
+    zatex_fp_metrics(h, &m);
+    // Valid 'x' maps to a non-zero glyph; setting bit 21 (0x00200078) must NOT alias 'x'.
+    try std.testing.expect(m.glyph_id.?(m.ctx, 0, 'x') != 0);
+    try std.testing.expectEqual(@as(u16, 0), m.glyph_id.?(m.ctx, 0, 0x00200078));
+    try std.testing.expectEqual(@as(u16, 0), m.glyph_id.?(m.ctx, 0, 0x110000));
+    try std.testing.expectEqual(@as(u16, 0), m.glyph_id.?(m.ctx, 0, 0xFFFFFFFF));
 }

@@ -256,7 +256,8 @@ pub const Stack = struct {
         const f = &self.faces[r.index];
         // min_height arrives denominated at 1000 units; convert to
         // font units for the MATH advance comparison.
-        const need = @divTrunc(min_height * f.font.upm, 1000);
+        const scaled = @divTrunc(@as(i64, min_height) * @as(i64, f.font.upm), 1000);
+        const need: i32 = @intCast(std.math.clamp(scaled, @as(i64, std.math.minInt(i32)), @as(i64, std.math.maxInt(i32))));
         const v = otmath.vertVariant(f.font, r.gid, need) catch return glyph;
         // A picked variant stays in this face's namespace.
         const u = f.base + v;
@@ -688,7 +689,9 @@ test "non-1000 UPM inkFor avoids double-scaling and kernFor scales height" {
     W.w16(&buf, &pos, 400);
     W.w16(&buf, &pos, 0);
     W.w16(&buf, &pos, 204);
+    W.w16(&buf, &pos, 0);
     W.w16(&buf, &pos, 409);
+    W.w16(&buf, &pos, 0);
     W.patch16(&buf, kern_rel_at, ki - (math_at + 10));
     W.patch16(&buf, cov_rel_at, cov - ki);
     W.patch16(&buf, tr_rel_at, tr - ki);
@@ -733,4 +736,7 @@ test "non-1000 UPM inkFor avoids double-scaling and kernFor scales height" {
     // 150 -> 307 <= 400 -> 204 -> 99; 250 -> 512 > 400 -> 409 -> 199.
     try std.testing.expectEqual(@as(i32, 99), prov.kernCorrection.?(prov.ctx, 0, g, 150, .top_right));
     try std.testing.expectEqual(@as(i32, 199), prov.kernCorrection.?(prov.ctx, 0, g, 250, .top_right));
+    // variantFor must not overflow i32 when min_height * upm exceeds maxInt(i32).
+    try std.testing.expectEqual(g, cstack.variantFor(g, std.math.maxInt(i32)));
+    try std.testing.expectEqual(g, cstack.variantFor(g, std.math.minInt(i32)));
 }

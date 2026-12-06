@@ -218,6 +218,7 @@ pub fn fillLines(pixels: []u8, cw: usize, ch: usize, lines: []const Line, col: C
                 if (wind != 0 and xb > xa) {
                     const a = @max(xa, @as(f32, @floatFromInt(rx0)));
                     const b = @min(xb, @as(f32, @floatFromInt(rx1)));
+                    if (b <= a) continue;
                     var px: usize = @as(usize, @intFromFloat(a));
                     if (px < rx0) px = rx0;
                     while (px < rx1 and @as(f32, @floatFromInt(px)) < b) : (px += 1) {
@@ -668,6 +669,30 @@ test "fillLines near-opaque paint blends, never stores (issue #285)" {
     fillLines(&px, cw, ch, &tri, translucent, &cov);
     // Centroid pixel (5,3) is fully covered: must hold the blend.
     try std.testing.expectEqual([4]u8{ 127, 127, 127, 255 }, px[(ch - 1 - 3) * cw * 4 + 5 * 4 ..][0..4].*);
+}
+
+test "fillLines skips off-canvas right intervals without float-to-usize panic" {
+    const cw = 8;
+    const ch = 8;
+    var px: [cw * ch * 4]u8 = @splat(255);
+    var cov: [cw]f32 = undefined;
+    // One in-bounds square [2..6]x[2..6] plus a far-right square at x ~ 1e25.
+    // The far-right interval has a = 1e25 > rx1 = 8 = b; without `if (b <= a) continue;`
+    // `@as(usize, @intFromFloat(a))` would panic.
+    const far: f32 = 1.0e25;
+    const lines = [_]Line{
+        .{ .x0 = 2, .y0 = 2, .x1 = 6, .y1 = 2 },
+        .{ .x0 = 6, .y0 = 2, .x1 = 6, .y1 = 6 },
+        .{ .x0 = 6, .y0 = 6, .x1 = 2, .y1 = 6 },
+        .{ .x0 = 2, .y0 = 6, .x1 = 2, .y1 = 2 },
+        .{ .x0 = far, .y0 = 2, .x1 = far + 1.0e24, .y1 = 2 },
+        .{ .x0 = far + 1.0e24, .y0 = 2, .x1 = far + 1.0e24, .y1 = 6 },
+        .{ .x0 = far + 1.0e24, .y0 = 6, .x1 = far, .y1 = 6 },
+        .{ .x0 = far, .y0 = 6, .x1 = far, .y1 = 2 },
+    };
+    fillLines(&px, cw, ch, &lines, black, &cov);
+    // In-bounds interior pixel (4, 4) was painted black.
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, px[(ch - 1 - 4) * cw * 4 + 4 * 4 ..][0..4].*);
 }
 
 test "strokeLine diagonals match the unclipped path (issue #285)" {

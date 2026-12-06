@@ -161,7 +161,7 @@ fn familyName(bytes: []const u8, out: *[32]u16) error{FontLoad}!usize {
     const plat = try u16be(bytes, rec);
     if (plat == 3) {
         const n = slen / 2;
-        if (n == 0 or n > 32) return error.FontLoad;
+        if (n == 0 or n >= 32) return error.FontLoad;
         var k: usize = 0;
         while (k < n) : (k += 1) {
             const u = std.mem.readInt(u16, bytes[soff + k * 2 ..][0..2], .big);
@@ -169,7 +169,7 @@ fn familyName(bytes: []const u8, out: *[32]u16) error{FontLoad}!usize {
         }
         return n;
     } else {
-        if (slen == 0 or slen > 32) return error.FontLoad;
+        if (slen == 0 or slen >= 32) return error.FontLoad;
         var k: usize = 0;
         while (k < slen) : (k += 1) {
             const c = bytes[soff + k];
@@ -182,6 +182,7 @@ fn familyName(bytes: []const u8, out: *[32]u16) error{FontLoad}!usize {
 pub const GdiFont = struct {
     hdc: HDC,
     metrics_font: HFONT,
+    prev_font: HGDIOBJ = null,
     family: [32]u16,
     upm: u16,
 
@@ -207,13 +208,13 @@ pub const GdiFont = struct {
         // One-em metrics font: device units equal font units, so no
         // scaling error enters extents (mirrors sw outline units).
         const mf = CreateFontIndirectW(&LOGFONTW{ .lfHeight = -@as(i32, upm), .lfFaceName = family }) orelse return error.FontLoad;
-        _ = SelectObject(hdc, mf);
-        return .{ .hdc = hdc, .metrics_font = mf, .family = family, .upm = upm };
+        const prev_font = SelectObject(hdc, mf);
+        return .{ .hdc = hdc, .metrics_font = mf, .prev_font = prev_font, .family = family, .upm = upm };
     }
 
     pub fn close(self: *GdiFont) void {
         if (comptime !on_windows) return;
-        _ = SelectObject(self.hdc, null);
+        _ = SelectObject(self.hdc, self.prev_font);
         _ = DeleteObject(self.metrics_font);
         _ = DeleteDC(self.hdc);
         // Private resource dies with the process; no removal call.
@@ -409,6 +410,43 @@ test "family name rejects truncation" {
     var out: [32]u16 = [_]u16{0} ** 32;
     try std.testing.expectError(error.FontLoad, familyName(&[_]u8{ 0, 1 }, &out));
     try std.testing.expectError(error.FontLoad, familyName(&[_]u8{0} ** 40, &out));
+}
+
+test "family name rejects 32-char name to preserve NUL terminator" {
+    // Minimal SFNT with a single Mac Roman nameID=1 record of length 32.
+    var b: [128]u8 = [_]u8{0} ** 128;
+    const w16 = struct {
+        fn f(buf: []u8, o: usize, v: u16) void {
+            buf[o] = @intCast(v >> 8);
+            buf[o + 1] = @intCast(v & 0xFF);
+        }
+    }.f;
+    const w32 = struct {
+        fn f(buf: []u8, o: usize, v: u32) void {
+            buf[o] = @intCast(v >> 24);
+            buf[o + 1] = @intCast((v >> 16) & 0xFF);
+            buf[o + 2] = @intCast((v >> 8) & 0xFF);
+            buf[o + 3] = @intCast(v & 0xFF);
+        }
+    }.f;
+    w16(&b, 4, 1); // 1 table
+    @memcpy(b[12..16], "name");
+    w32(&b, 20, 28); // name_off = 28
+    w32(&b, 24, 6 + 12 + 32); // name_len = 50
+    w16(&b, 30, 1); // count = 1
+    w16(&b, 32, 18); // str_off = 28 + 18 = 46
+    // NameRecord at 34: plat=1, enc=0, lang=0, nid=1, slen=32, soff=0
+    w16(&b, 34, 1);
+    w16(&b, 40, 1);
+    w16(&b, 42, 32);
+    @memset(b[46..78], 'A');
+    var out: [32]u16 = [_]u16{0} ** 32;
+    try std.testing.expectError(error.FontLoad, familyName(b[0..78], &out));
+    // 31 chars succeeds and leaves out[31] == 0.
+    w16(&b, 42, 31);
+    const n = try familyName(b[0..78], &out);
+    try std.testing.expectEqual(@as(usize, 31), n);
+    try std.testing.expectEqual(@as(u16, 0), out[31]);
 }
 
 test "gdi backend degrades off-windows" {

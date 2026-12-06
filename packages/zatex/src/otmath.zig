@@ -288,9 +288,9 @@ fn cmap4(b: []const u8, off: usize, cp: u21, num_glyphs: u16) Error!u16 {
     if (range_off == 0) {
         gid = @as(u32, @bitCast(@as(i32, c) + delta)) & 0xFFFF;
     } else {
-        const idx = range_base + lo * 2 + range_off + (c - start) * 2;
+        const idx = range_base + lo * 2 + range_off + @as(usize, c - start) * 2;
         gid = try u16be(b, idx);
-        if (gid != 0) gid = (gid + @as(u32, @bitCast(@as(i32, delta)))) & 0xFFFF;
+        if (gid != 0) gid = (gid +% @as(u32, @bitCast(@as(i32, delta)))) & 0xFFFF;
     }
     if (gid >= num_glyphs) return 0;
     return @intCast(gid);
@@ -432,15 +432,15 @@ pub fn kernCorrection(f: Font, glyph: u16, height: i32, corner: KernCorner) Erro
     if (t_rel == 0) return 0;
     const t = ki + t_rel;
     const n = try u16be(b, t);
-    // CorrectionHeight[n] are MathValueRecords (value i16 + device
-    // u16); KernValues[n+1] follow as i16s. First height at or above
-    // the query wins, else the last value (OpenType MATH semantics).
+    // CorrectionHeight[n] and KernValues[n+1] are both MathValueRecords
+    // (value i16 + deviceOffset u16 = 4 bytes each). First height at or
+    // above the query wins, else the last value (OpenType MATH semantics).
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const h = try i16be(b, t + 2 + i * 4);
         if (height <= h) break;
     }
-    return try i16be(b, t + 2 + n * 4 + i * 2);
+    return try i16be(b, t + 2 + @as(usize, n) * 4 + i * 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +613,7 @@ fn cffCtx(f: Font) Error!CffCtx {
     // Top DICT: CharStrings 17, Private 18 (size, offset).
     const cs = try dictOp(top, 17);
     if (cs == null or cs.?.n != 1 or cs.?.v[0] < 0) return error.UnsupportedTable;
-    const cs_abs = base + @as(usize, @intCast(cs.?.v[0]));
+    const cs_abs = std.math.add(usize, base, @as(usize, @intCast(cs.?.v[0]))) catch return error.Truncated;
     if (cs_abs >= bytes.len) return error.Truncated;
     const csi = (try cffIndex(bytes, cs_abs)).idx;
     var local: ?CffIndex = null;
@@ -628,12 +628,13 @@ fn cffCtx(f: Font) Error!CffCtx {
             .local = null,
             .global = if (gsi.idx.count == 0) null else gsi.idx,
         };
-        const priv_abs = base + @as(usize, @intCast(pr.v[1]));
-        if (priv_abs + size < priv_abs or priv_abs + size > bytes.len) return error.Truncated;
+        const priv_abs = std.math.add(usize, base, @as(usize, @intCast(pr.v[1]))) catch return error.Truncated;
+        const priv_end = std.math.add(usize, priv_abs, size) catch return error.Truncated;
+        if (priv_end > bytes.len) return error.Truncated;
         // Private DICT: Subrs 19 (offset relative to Private start).
         if (try dictOp(bytes[priv_abs..][0..size], 19)) |sr| {
             if (sr.n != 1 or sr.v[0] < 0) return error.UnsupportedTable;
-            const sub_abs = priv_abs + @as(usize, @intCast(sr.v[0]));
+            const sub_abs = std.math.add(usize, priv_abs, @as(usize, @intCast(sr.v[0]))) catch return error.Truncated;
             if (sub_abs >= bytes.len) return error.Truncated;
             const li = (try cffIndex(bytes, sub_abs)).idx;
             if (li.count != 0) local = li;
@@ -1020,7 +1021,7 @@ fn runCs(ctx: *const CffCtx, prog: []const u8, st: *BoundsSt, depth: u8) Error!v
                     36 => { // hflex1
                         if (st.n != 9) return error.UnsupportedTable;
                         const s = st.stack;
-                        const dy6 = 0 -% (s[1] +% s[3] +% s[5] +% s[7]);
+                        const dy6 = 0 -% (s[1] +% s[3] +% s[7]);
                         try curve(st, s[0], s[1], s[2], s[3], s[4], 0);
                         try curve(st, s[5], 0, s[6], s[7], s[8], dy6);
                         st.n = 0;
@@ -1150,6 +1151,7 @@ pub fn italicCorrection(f: Font, glyph: u16) Error!i32 {
     if (f.math_off == 0) return error.UnsupportedTable;
     const b = f.bytes;
     const info_rel = try u16be(b, f.glyph_info_off);
+    if (info_rel == 0) return 0;
     const info = f.glyph_info_off + info_rel;
     const cov_rel = try u16be(b, info);
     if (cov_rel == 0) return 0;
@@ -1593,7 +1595,7 @@ test "kern corner routing and height selection" {
     f.w16(1);
     f.w16(1);
     f.w16(7);
-    // TR table: heights [100, 300] -> kerns [10, 20, 30].
+    // TR table: heights [100, 300] -> kerns [10, 20, 30] (MathValueRecords: value + 0 deviceOffset).
     const tr = f.pos;
     f.w16(2);
     f.w16(100);
@@ -1601,15 +1603,20 @@ test "kern corner routing and height selection" {
     f.w16(300);
     f.w16(0);
     f.w16(10);
+    f.w16(0);
     f.w16(20);
+    f.w16(0);
     f.w16(30);
-    // BR table: heights [200] -> kerns [5, 15].
+    f.w16(0);
+    // BR table: heights [200] -> kerns [5, 15] (MathValueRecords: value + 0 deviceOffset).
     const br = f.pos;
     f.w16(1);
     f.w16(200);
     f.w16(0);
     f.w16(5);
+    f.w16(0);
     f.w16(15);
+    f.w16(0);
     // variants dummy.
     while (f.pos < math_at + 200) f.w16(0);
     f.w16(0);
@@ -1957,4 +1964,179 @@ test "otmath CFF subr-bomb hits op budget without hanging" {
 
     const font = try load(fx.bytes());
     try std.testing.expectError(error.UnsupportedTable, glyphBounds(font, 0));
+}
+
+test "otmath cmap4 negative delta with rangeOffset and wide segment" {
+    // 2 segments:
+    // seg 0: [0x0010, 0x0010], idDelta = -5, idRangeOffset = 4 (points into glyphIdArray: [7]) -> (7 - 5) & 0xFFFF = 2.
+    // seg 1: [0x0100, 0x9000], idDelta = 0, idRangeOffset = 2 -> (0x9000 - 0x0100) * 2 = 0x11E00 > u16 max; must return Truncated, not overflow u16.
+    var b: [128]u8 = [_]u8{0} ** 128;
+    var p: usize = 0;
+    const W = struct {
+        fn w16(buf: []u8, pos: *usize, v: u16) void {
+            buf[pos.*] = @intCast(v >> 8);
+            buf[pos.* + 1] = @intCast(v & 0xFF);
+            pos.* += 2;
+        }
+    };
+    W.w16(&b, &p, 4); // format
+    W.w16(&b, &p, 32); // length
+    W.w16(&b, &p, 0); // language
+    W.w16(&b, &p, 4); // segCountX2 (2 segs)
+    W.w16(&b, &p, 0);
+    W.w16(&b, &p, 0);
+    W.w16(&b, &p, 0);
+    // endCode
+    W.w16(&b, &p, 0x0010);
+    W.w16(&b, &p, 0x9000);
+    W.w16(&b, &p, 0); // reservedPad
+    // startCode
+    W.w16(&b, &p, 0x0010);
+    W.w16(&b, &p, 0x0100);
+    // idDelta
+    W.w16(&b, &p, @bitCast(@as(i16, -5)));
+    W.w16(&b, &p, 0);
+    // idRangeOffset
+    W.w16(&b, &p, 4); // seg 0: range_base + 0 + 4 -> glyphIdArray[0]
+    W.w16(&b, &p, 2); // seg 1: non-zero rangeOffset
+    // glyphIdArray[0] = 7
+    W.w16(&b, &p, 7);
+
+    try std.testing.expectEqual(@as(u16, 2), try cmap4(b[0..p], 0, 0x0010, 100));
+    try std.testing.expectError(error.Truncated, cmap4(b[0..p], 0, 0x9000, 100));
+}
+
+test "otmath mathKern large count returns Truncated without u16 overflow" {
+    // Minimal synthetic Font with MATH -> GlyphInfo -> MathKernInfo -> top_right table having n = 20000.
+    // 20000 * 4 = 80000 > maxInt(u16); must not panic on u16 multiplication.
+    var b: [128]u8 = [_]u8{0} ** 128;
+    const w16 = struct {
+        fn f(buf: []u8, off: usize, v: u16) void {
+            buf[off] = @intCast(v >> 8);
+            buf[off + 1] = @intCast(v & 0xFF);
+        }
+    }.f;
+    // glyph_info at 0: mathKernInfo offset at +6 = 8
+    w16(&b, 6, 8);
+    // MathKernInfo at 8: cov_rel = 12 (at 20), count = 1, top_right_rel = 18 (at 26)
+    w16(&b, 8, 12);
+    w16(&b, 10, 1);
+    w16(&b, 12, 18);
+    // Coverage format 1 at 20: count = 1, glyph = 1
+    w16(&b, 20, 1);
+    w16(&b, 22, 1);
+    w16(&b, 24, 1);
+    // MathKern table at 26: heightCount n = 20000, first height = 1000 (so query 0 breaks at i=0 and hits n*4!)
+    w16(&b, 26, 20000);
+    w16(&b, 28, 1000);
+
+    const font = Font{
+        .bytes = b[0..40],
+        .upm = 1000,
+        .num_glyphs = 10,
+        .cmap_off = 0,
+        .cmap12_off = 0,
+        .cmap4_off = 0,
+        .hmtx_off = 0,
+        .hmetrics = 1,
+        .math_off = 1,
+        .const_off = 0,
+        .glyph_info_off = 0,
+        .variants_off = 0,
+        .loca_off = 0,
+        .glyf_off = 0,
+        .glyf_len = 0,
+        .index_to_loc_format = -1,
+    };
+    try std.testing.expectError(error.Truncated, kernCorrection(font, 1, 0, .top_right));
+}
+
+test "otmath italicCorrection returns 0 when MathItalicsCorrectionInfo offset is 0" {
+    var b: [16]u8 = [_]u8{0} ** 16;
+    // Put non-zero garbage at offset 2..15 so that if info_rel == 0 were not checked,
+    // reading at glyph_info_off + 0 would see non-zero data or fail.
+    b[2] = 0x00;
+    b[3] = 0x01;
+    const font = Font{
+        .bytes = &b,
+        .upm = 1000,
+        .num_glyphs = 10,
+        .cmap_off = 0,
+        .cmap12_off = 0,
+        .cmap4_off = 0,
+        .hmtx_off = 0,
+        .hmetrics = 1,
+        .math_off = 1,
+        .const_off = 0,
+        .glyph_info_off = 0,
+        .variants_off = 0,
+        .loca_off = 0,
+        .glyf_off = 0,
+        .glyf_len = 0,
+        .index_to_loc_format = -1,
+    };
+    try std.testing.expectEqual(@as(i32, 0), try italicCorrection(font, 1));
+}
+
+test "otmath CFF hflex1 computes dy6 without s[5] (dx4)" {
+    var fx = CffFixture{};
+    fx.w32(0x00010000);
+    fx.w16(6);
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+    for (0..6) |_| {
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+    }
+    fx.table(0x68656164, 0);
+    for (0..9) |_| fx.w16(0);
+    fx.w16(1000);
+    fx.table(0x6D617870, 1);
+    fx.w32(0);
+    fx.w16(1);
+    fx.table(0x636D6170, 2);
+    fx.w16(0);
+    fx.w16(0);
+    fx.table(0x686D7478, 3);
+    fx.w16(500);
+    fx.w16(0);
+    fx.table(0x68686561, 4);
+    for (0..17) |_| fx.w16(0);
+    fx.w16(1);
+    fx.table(0x43464620, 5);
+    const cff_start = fx.pos;
+    // Header (4)
+    for ([_]u8{ 1, 0, 4, 1 }) |b| fx.w8(b);
+    // Name INDEX (6)
+    for ([_]u8{ 0, 1, 1, 1, 2, 'X' }) |b| fx.w8(b);
+    // Top DICT INDEX: CharStrings offset (28 + u16 + 17)
+    for ([_]u8{ 0, 1, 1, 1, 5, 28 }) |b| fx.w8(b);
+    const cs_off_patch = fx.pos;
+    fx.w16(0);
+    fx.w8(17);
+    // String INDEX (empty) & GlobalSubrs INDEX (empty)
+    fx.w16(0);
+    fx.w16(0);
+    // Patch CharStrings offset
+    const cs_rel = fx.pos - cff_start;
+    fx.buf[cs_off_patch] = @intCast(cs_rel >> 8);
+    fx.buf[cs_off_patch + 1] = @intCast(cs_rel & 0xFF);
+    // CharStrings INDEX: 1 glyph = rmoveto(0,0), hflex1(10,50,20,30,10,100,20,-20,10), endchar
+    const cs = [_]u8{
+        139, 139, 21, // rmoveto(0, 0)
+        149, 189, 159, 169, 149, 239, 159, 119, 149, 12, 36, // hflex1
+        14, // endchar
+    };
+    fx.w16(1);
+    fx.w8(1);
+    fx.w8(1);
+    fx.w8(1 + cs.len);
+    for (cs) |b| fx.w8(b);
+
+    const font = try load(fx.bytes());
+    // Correct dy6 = -(50 + 30 + -20) = -60 lands at (170, 0) -> y_min = 0, y_max = 80.
+    try std.testing.expectEqual([4]i32{ 0, 0, 170, 80 }, try glyphBounds(font, 0));
 }
