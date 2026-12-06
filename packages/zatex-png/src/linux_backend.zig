@@ -307,6 +307,10 @@ pub const FtCanvas = struct {
         return .{ .swc = try sw.Canvas.create(w, h) };
     }
 
+    pub fn clearFontCache(self: *FtCanvas) void {
+        self.swc.clearFontCache();
+    }
+
     pub fn close(self: *FtCanvas) void {
         self.swc.close();
     }

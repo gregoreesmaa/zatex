@@ -57,11 +57,12 @@ comptime {
         @compileError("zatex-png backend Font must expose load/close/extents1000/inkBounds1000");
     }
     if (!@hasDecl(I.Canvas, "create") or !@hasDecl(I.Canvas, "close") or
+        !@hasDecl(I.Canvas, "clearFontCache") or
         !@hasDecl(I.Canvas, "setFill") or !@hasDecl(I.Canvas, "fillRect") or
         !@hasDecl(I.Canvas, "setStroke") or !@hasDecl(I.Canvas, "strokeLine") or
         !@hasDecl(I.Canvas, "beginRun") or !@hasDecl(I.Canvas, "writePng"))
     {
-        @compileError("zatex-png backend Canvas must expose create/close/setFill/fillRect/setStroke/strokeLine/beginRun/writePng");
+        @compileError("zatex-png backend Canvas must expose create/close/clearFontCache/setFill/fillRect/setStroke/strokeLine/beginRun/writePng");
     }
     if (!@hasDecl(I.Run, "drawGlyph") or !@hasDecl(I.Run, "end")) {
         @compileError("zatex-png backend Run must expose drawGlyph/end");

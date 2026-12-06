@@ -30,17 +30,24 @@ pub const CanvasPool = struct {
     cached: ?backend.impl.Canvas = null,
     w: usize = 0,
     h: usize = 0,
+    font_id: u64 = 0,
 
     pub fn deinit(self: *CanvasPool) void {
         if (self.cached) |*c| c.close();
         self.cached = null;
+        self.font_id = 0;
     }
 
-    fn take(self: *CanvasPool, w: usize, h: usize) error{RenderInit}!backend.impl.Canvas {
+    fn take(self: *CanvasPool, w: usize, h: usize, font_id: u64) error{RenderInit}!backend.impl.Canvas {
         if (self.cached) |c| {
             if (self.w == w and self.h == h) {
+                var reused = c;
                 self.cached = null;
-                return c;
+                if (self.font_id != font_id) {
+                    reused.clearFontCache();
+                    self.font_id = font_id;
+                }
+                return reused;
             }
             var old = c;
             old.close();
@@ -49,14 +56,16 @@ pub const CanvasPool = struct {
         const fresh = try backend.impl.Canvas.create(w, h);
         self.w = w;
         self.h = h;
+        self.font_id = font_id;
         return fresh;
     }
 
-    fn give(self: *CanvasPool, canvas: backend.impl.Canvas, w: usize, h: usize) void {
+    fn give(self: *CanvasPool, canvas: backend.impl.Canvas, w: usize, h: usize, font_id: u64) void {
         std.debug.assert(self.cached == null);
         self.cached = canvas;
         self.w = w;
         self.h = h;
+        self.font_id = font_id;
     }
 };
 
@@ -86,9 +95,9 @@ pub fn renderToPngPooled(
     pool: ?*CanvasPool,
 ) Error!void {
     const g = geometry(font, layout, px_per_em, pad_px);
-    var canvas = if (pool) |p| try p.take(g.w, g.h) else try backend.impl.Canvas.create(g.w, g.h);
+    var canvas = if (pool) |p| try p.take(g.w, g.h, font.id) else try backend.impl.Canvas.create(g.w, g.h);
     defer {
-        if (pool) |p| p.give(canvas, g.w, g.h) else canvas.close();
+        if (pool) |p| p.give(canvas, g.w, g.h, font.id) else canvas.close();
     }
     try renderInto(&canvas, font, layout, g);
     try canvas.writePng(out_path);
@@ -1087,4 +1096,17 @@ test "canvas pool renders byte-identically, hit and miss" {
     try std.testing.expectEqualSlices(u8, ba, bb);
     try std.testing.expectEqualSlices(u8, ba, bc);
     try std.testing.expectEqualSlices(u8, ba, be);
+
+    // Reusing the pool with a distinct Font instance must invalidate the
+    // canvas's pointer-keyed font cache and track the new font id.
+    var font2 = try Font.load(alloc, @import("build_options").fixture_font);
+    defer font2.close();
+    try std.testing.expect(font.id != font2.id);
+    const prev_id = pool.font_id;
+    try renderToPngPooled(&font2, la, 48, 16, paths[2], &pool);
+    try std.testing.expectEqual(font2.id, pool.font_id);
+    try std.testing.expect(pool.font_id != prev_id);
+    const bf2 = try readPoolFile(alloc, paths[2]);
+    defer alloc.free(bf2);
+    try std.testing.expectEqualSlices(u8, ba, bf2);
 }

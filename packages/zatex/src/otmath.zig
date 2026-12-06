@@ -78,7 +78,7 @@ pub const Font = struct {
 };
 
 fn u16be(b: []const u8, off: usize) Error!u16 {
-    if (off + 2 > b.len) return error.Truncated;
+    if (off > b.len or b.len - off < 2) return error.Truncated;
     return (@as(u16, b[off]) << 8) | b[off + 1];
 }
 
@@ -87,7 +87,7 @@ fn i16be(b: []const u8, off: usize) Error!i16 {
 }
 
 fn u32be(b: []const u8, off: usize) Error!u32 {
-    if (off + 4 > b.len) return error.Truncated;
+    if (off > b.len or b.len - off < 4) return error.Truncated;
     return (@as(u32, b[off]) << 24) | (@as(u32, b[off + 1]) << 16) |
         (@as(u32, b[off + 2]) << 8) | b[off + 3];
 }
@@ -135,46 +135,48 @@ pub fn load(bytes: []const u8) Error!Font {
     const cmap = tableOff(bytes, tag('c', 'm', 'a', 'p')) catch return error.NotAFont;
     const hmtx = tableOff(bytes, tag('h', 'm', 't', 'x')) catch return error.NotAFont;
     const hhea = tableOff(bytes, tag('h', 'h', 'e', 'a')) catch return error.NotAFont;
-    const upm = try u16be(bytes, head + 18);
+    const upm = try u16be(bytes, std.math.add(usize, head, 18) catch return error.Truncated);
     if (upm == 0) return error.NotAFont;
-    const num_glyphs = try u16be(bytes, maxp + 4);
-    const hmetrics = try u16be(bytes, hhea + 34);
+    const num_glyphs = try u16be(bytes, std.math.add(usize, maxp, 4) catch return error.Truncated);
+    const hmetrics = try u16be(bytes, std.math.add(usize, hhea, 34) catch return error.Truncated);
     var math_off: usize = 0;
     var const_off: usize = 0;
     var glyph_info_off: usize = 0;
     var variants_off: usize = 0;
     if (tableOff(bytes, tag('M', 'A', 'T', 'H'))) |mo| {
         if (try u32be(bytes, mo) == 0x00010000) {
-            const co = try u16be(bytes, mo + 4);
-            const gio = try u16be(bytes, mo + 6);
-            const vo = try u16be(bytes, mo + 8);
+            const co = try u16be(bytes, std.math.add(usize, mo, 4) catch return error.Truncated);
+            const gio = try u16be(bytes, std.math.add(usize, mo, 6) catch return error.Truncated);
+            const vo = try u16be(bytes, std.math.add(usize, mo, 8) catch return error.Truncated);
             if (co != 0 and gio != 0 and vo != 0) {
                 math_off = mo;
-                const_off = mo + co;
-                glyph_info_off = mo + gio;
-                variants_off = mo + vo;
+                const_off = std.math.add(usize, mo, co) catch return error.Truncated;
+                glyph_info_off = std.math.add(usize, mo, gio) catch return error.Truncated;
+                variants_off = std.math.add(usize, mo, vo) catch return error.Truncated;
             }
         }
     } else |_| {}
     var cmap12_off: usize = 0;
     var cmap4_off: usize = 0;
-    if (u16be(bytes, cmap + 2)) |ncmap| {
-        var i: usize = 0;
-        while (i < ncmap) : (i += 1) {
-            const rec = cmap + 4 + i * 8;
-            const plat = u16be(bytes, rec) catch break;
-            const enc = u16be(bytes, rec + 2) catch break;
-            const off = u32be(bytes, rec + 4) catch break;
-            const sub_off = std.math.add(usize, cmap, off) catch continue;
-            const fmt = u16be(bytes, sub_off) catch continue;
-            // Prefer Windows Unicode full (3,10) format 12; then any format 12 / format 4.
-            if (plat == 3 and enc == 10 and fmt == 12) {
-                cmap12_off = sub_off;
-                break;
+    if (std.math.add(usize, cmap, 2)) |cmap_cnt_off| {
+        if (u16be(bytes, cmap_cnt_off)) |ncmap| {
+            var i: usize = 0;
+            while (i < ncmap) : (i += 1) {
+                const rec = std.math.add(usize, cmap, 4 + i * 8) catch break;
+                const plat = u16be(bytes, rec) catch break;
+                const enc = u16be(bytes, std.math.add(usize, rec, 2) catch break) catch break;
+                const off = u32be(bytes, std.math.add(usize, rec, 4) catch break) catch break;
+                const sub_off = std.math.add(usize, cmap, off) catch continue;
+                const fmt = u16be(bytes, sub_off) catch continue;
+                // Prefer Windows Unicode full (3,10) format 12; then any format 12 / format 4.
+                if (plat == 3 and enc == 10 and fmt == 12) {
+                    cmap12_off = sub_off;
+                    break;
+                }
+                if (fmt == 12 and cmap12_off == 0) cmap12_off = sub_off;
+                if (fmt == 4 and cmap4_off == 0) cmap4_off = sub_off;
             }
-            if (fmt == 12 and cmap12_off == 0) cmap12_off = sub_off;
-            if (fmt == 4 and cmap4_off == 0) cmap4_off = sub_off;
-        }
+        } else |_| {}
     } else |_| {}
     var loca_off: usize = 0;
     var glyf_off: usize = 0;
@@ -301,10 +303,12 @@ pub fn advance(f: Font, glyph: u16) Error!i32 {
     if (glyph >= f.num_glyphs) return error.Truncated;
     const b = f.bytes;
     if (glyph < f.hmetrics) {
-        return try u16be(b, f.hmtx_off + @as(usize, glyph) * 4);
+        const off = std.math.add(usize, f.hmtx_off, @as(usize, glyph) * 4) catch return error.Truncated;
+        return try u16be(b, off);
     }
     const last = if (f.hmetrics == 0) 0 else f.hmetrics - 1;
-    return try u16be(b, f.hmtx_off + @as(usize, last) * 4);
+    const off = std.math.add(usize, f.hmtx_off, @as(usize, last) * 4) catch return error.Truncated;
+    return try u16be(b, off);
 }
 
 /// Coverage check: format 1 (list) or 2 (ranges).
@@ -369,7 +373,9 @@ pub fn vertVariant(f: Font, glyph: u16, min_advance: i32) Error!u16 {
     if (f.math_off == 0) return error.UnsupportedTable;
     const b = f.bytes;
     const vo = f.variants_off;
-    const vert_cov = vo + (try u16be(b, vo + 2));
+    const vert_cov_rel = try u16be(b, std.math.add(usize, vo, 2) catch return error.Truncated);
+    if (vert_cov_rel == 0) return glyph;
+    const vert_cov = std.math.add(usize, vo, vert_cov_rel) catch return error.Truncated;
     const idx = (try coverageIndex(b, vert_cov, glyph)) orelse return glyph;
     const count = try u16be(b, vo + 6);
     if (idx >= count) return glyph;
@@ -472,9 +478,10 @@ fn u8at(b: []const u8, off: usize) Error!u8 {
 }
 
 fn readOff(b: []const u8, at: usize, size: u8) Error!u32 {
+    if (at > b.len or b.len - at < size) return error.Truncated;
     var v: u32 = 0;
     var i: usize = 0;
-    while (i < size) : (i += 1) v = (v << 8) | try u8at(b, at + i);
+    while (i < size) : (i += 1) v = (v << 8) | b[at + i];
     return v;
 }
 
@@ -487,18 +494,21 @@ const CffIndex = struct {
 
 fn cffIndex(bytes: []const u8, off: usize) Error!struct { idx: CffIndex, next: usize } {
     const count = try u16be(bytes, off);
-    if (count == 0) return .{
-        .idx = .{ .count = 0, .off_size = 0, .offs = 0, .data = off + 2 },
-        .next = off + 2,
-    };
-    const os = try u8at(bytes, off + 2);
+    if (count == 0) {
+        const next = std.math.add(usize, off, 2) catch return error.Truncated;
+        return .{
+            .idx = .{ .count = 0, .off_size = 0, .offs = 0, .data = next },
+            .next = next,
+        };
+    }
+    const os = try u8at(bytes, std.math.add(usize, off, 2) catch return error.Truncated);
     if (os < 1 or os > 4) return error.UnsupportedTable;
-    const offs = off + 3;
-    const data = offs + (@as(usize, count) + 1) * os;
+    const offs = std.math.add(usize, off, 3) catch return error.Truncated;
+    const data = std.math.add(usize, offs, (@as(usize, count) + 1) * os) catch return error.Truncated;
     if (data > bytes.len) return error.Truncated;
     const last = try readOff(bytes, offs + @as(usize, count) * os, os);
     if (last == 0) return error.UnsupportedTable;
-    const next = data + last - 1;
+    const next = std.math.add(usize, data, @as(usize, last - 1)) catch return error.Truncated;
     if (next > bytes.len) return error.Truncated;
     return .{ .idx = .{ .count = count, .off_size = os, .offs = offs, .data = data }, .next = next };
 }
@@ -508,8 +518,8 @@ fn cffElem(bytes: []const u8, idx: CffIndex, i: u32) Error![]const u8 {
     const s = try readOff(bytes, idx.offs + @as(usize, i) * idx.off_size, idx.off_size);
     const e = try readOff(bytes, idx.offs + (@as(usize, i) + 1) * idx.off_size, idx.off_size);
     if (s == 0 or e < s) return error.UnsupportedTable;
-    const a = idx.data + s - 1;
-    const b = idx.data + e - 1;
+    const a = std.math.add(usize, idx.data, @as(usize, s - 1)) catch return error.Truncated;
+    const b = std.math.add(usize, idx.data, @as(usize, e - 1)) catch return error.Truncated;
     if (b > bytes.len or a > b) return error.Truncated;
     return bytes[a..b];
 }
@@ -2139,4 +2149,50 @@ test "otmath CFF hflex1 computes dy6 without s[5] (dx4)" {
     const font = try load(fx.bytes());
     // Correct dy6 = -(50 + 30 + -20) = -60 lands at (170, 0) -> y_min = 0, y_max = 80.
     try std.testing.expectEqual([4]i32{ 0, 0, 170, 80 }, try glyphBounds(font, 0));
+}
+
+test "vertVariant returns glyph when vertGlyphCoverageOffset is zero" {
+    var fx = CffFixture{};
+    fx.w32(0x00010000);
+    fx.w16(6);
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+    for (0..6) |_| {
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+    }
+    fx.table(0x68656164, 0);
+    for (0..9) |_| fx.w16(0);
+    fx.w16(1000);
+    fx.table(0x6D617870, 1);
+    fx.w32(0);
+    fx.w16(4);
+    fx.table(0x636D6170, 2);
+    fx.w16(0);
+    fx.w16(0);
+    fx.table(0x686D7478, 3);
+    fx.w16(500);
+    fx.w16(0);
+    fx.table(0x68686561, 4);
+    for (0..17) |_| fx.w16(0);
+    fx.w16(1);
+    // MATH table: version 1.0, non-zero offsets for constants/glyphInfo/variants.
+    fx.table(0x4D415448, 5);
+    fx.w32(0x00010000);
+    fx.w16(10); // mathConstantsOffset
+    fx.w16(10); // mathGlyphInfoOffset
+    fx.w16(10); // mathVariantsOffset
+    // MathVariants at +10: minConnectorOverlap=0, vertGlyphCoverageOffset=0,
+    // horizGlyphCoverageOffset=0, vertGlyphCount=0, horizGlyphCount=0.
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+
+    const font = try load(fx.bytes());
+    try std.testing.expectEqual(@as(u16, 3), try vertVariant(font, 3, 2000));
 }

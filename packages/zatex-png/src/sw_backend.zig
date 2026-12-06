@@ -165,9 +165,15 @@ pub const Canvas = struct {
         };
     }
 
-    pub fn close(self: *Canvas) void {
+    pub fn clearFontCache(self: *Canvas) void {
         var it = self.glyphs.iterator();
         while (it.next()) |e| self.alloc.free(e.value_ptr.segs);
+        self.glyphs.clearRetainingCapacity();
+        self.nglyphs = 0;
+    }
+
+    pub fn close(self: *Canvas) void {
+        self.clearFontCache();
         self.glyphs.deinit();
         self.alloc.free(self.pixels);
         self.alloc.free(self.segs);

@@ -60,18 +60,18 @@ pub const Index = struct {
 };
 
 fn u16be(b: []const u8, off: usize) Error!u16 {
-    if (off + 2 > b.len) return error.Truncated;
+    if (off > b.len or b.len - off < 2) return error.Truncated;
     return (@as(u16, b[off]) << 8) | b[off + 1];
 }
 
 fn u32be(b: []const u8, off: usize) Error!u32 {
-    if (off + 4 > b.len) return error.Truncated;
+    if (off > b.len or b.len - off < 4) return error.Truncated;
     return (@as(u32, b[off]) << 24) | (@as(u32, b[off + 1]) << 16) |
         (@as(u32, b[off + 2]) << 8) | b[off + 3];
 }
 
 fn readOff(b: []const u8, off: usize, size: u8) Error!usize {
-    if (off + size > b.len) return error.Truncated;
+    if (off > b.len or b.len - off < size) return error.Truncated;
     var v: usize = 0;
     var k: usize = 0;
     while (k < size) : (k += 1) v = (v << 8) | b[off + k];
@@ -136,8 +136,8 @@ fn indexAt(bytes: []const u8, idx: Index, i: usize) Error!Span {
     const a = try readOff(bytes, idx.offsets + i * idx.off_size, idx.off_size);
     const b = try readOff(bytes, idx.offsets + (i + 1) * idx.off_size, idx.off_size);
     if (a == 0 or b < a) return error.BadCharstring;
-    const s = idx.base + a - 1;
-    const e = idx.base + b - 1;
+    const s = std.math.add(usize, idx.base, a - 1) catch return error.Truncated;
+    const e = std.math.add(usize, idx.base, b - 1) catch return error.Truncated;
     if (e > bytes.len or s > e) return error.Truncated;
     return .{ .start = s, .end = e };
 }
@@ -265,7 +265,7 @@ fn scanTop(bytes: []const u8, start: usize, end: usize) Error!TopInfo {
             n = 0;
             pc += 1;
         } else {
-            const d = try dictNum(bytes, pc);
+            const d = try dictNum(bytes[0..end], pc);
             if (n < stack.len) {
                 stack[n] = d.v;
                 n += 1;
@@ -293,7 +293,7 @@ fn scanPrivate(bytes: []const u8, start: usize, end: usize) Error!?usize {
             n = 0;
             pc += 1;
         } else {
-            const d = try dictNum(bytes, pc);
+            const d = try dictNum(bytes[0..end], pc);
             if (n < stack.len) {
                 stack[n] = d.v;
                 n += 1;
@@ -314,10 +314,10 @@ pub fn load(bytes: []const u8) Error!CffFont {
         return error.NotAFont;
     }
     const cff = tableOff(bytes, tag('C', 'F', 'F', ' ')) catch return error.NotAFont;
-    if (cff + 4 > bytes.len) return error.Truncated;
+    if (cff > bytes.len or bytes.len - cff < 4) return error.Truncated;
     if (bytes[cff] != 1) return error.UnsupportedFont; // CFF major version
     const hdr_size: usize = bytes[cff + 2];
-    if (hdr_size < 4 or cff + hdr_size > bytes.len) return error.Truncated;
+    if (hdr_size < 4 or bytes.len - cff < hdr_size) return error.Truncated;
 
     const name_idx = try readIndex(bytes, cff + hdr_size);
     const top_at = try indexEnd(bytes, name_idx);

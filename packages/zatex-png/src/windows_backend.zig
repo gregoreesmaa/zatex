@@ -287,6 +287,10 @@ pub const GdiCanvas = struct {
         self.swc.setStroke(r, g, b, a);
     }
 
+    pub fn clearFontCache(self: *GdiCanvas) void {
+        self.swc.clearFontCache();
+    }
+
     pub fn strokeLine(self: *GdiCanvas, x0: f64, y0: f64, x1: f64, y1: f64, t: f64) void {
         self.swc.strokeLine(x0, y0, x1, y1, t);
     }

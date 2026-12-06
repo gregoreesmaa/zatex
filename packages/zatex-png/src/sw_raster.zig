@@ -319,6 +319,9 @@ pub fn fillRect(pixels: []u8, cw: usize, ch: usize, x: f64, y: f64, w: f64, h: f
 /// (pinned by the test below) and diagonals antialias like KaTeX's
 /// SVG line. Zero-length segments draw nothing (butt caps meet).
 pub fn strokeLine(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64, y1: f64, t: f64, col: Color) void {
+    if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or
+        !std.math.isFinite(x1) or !std.math.isFinite(y1) or
+        !std.math.isFinite(t)) return;
     if (!(t > 0) or col.a <= 0) return;
     // Axis-aligned strokes are the rect the caps degenerate to (the
     // equivalence is pinned by the tests below), so route them
@@ -340,8 +343,9 @@ pub fn strokeLine(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64,
     const dx = x1 - x0;
     const dy = y1 - y0;
     const len2 = dx * dx + dy * dy;
-    if (!(len2 > 0)) return;
+    if (!(len2 > 0) or !std.math.isFinite(len2)) return;
     const len = @sqrt(len2);
+    if (!std.math.isFinite(len) or !(len > 0)) return;
     // Unit direction and left normal; half-planes: |n.p| <= hw caps
     // the edges, 0 <= d.p <= len caps the butt ends (p from p0).
     const ux = dx / len;
@@ -350,10 +354,12 @@ pub fn strokeLine(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64,
     const ny = ux;
     const hw = t / 2;
     // Bounding box of the parallelogram, clamped into the canvas.
-    const px0 = @min(x0, x1) - @abs(nx) * hw;
-    const px1 = @max(x0, x1) + @abs(nx) * hw;
-    const py0 = @min(y0, y1) - @abs(ny) * hw;
-    const py1 = @max(y0, y1) + @abs(ny) * hw;
+    const cwf: f64 = @floatFromInt(cw);
+    const chf: f64 = @floatFromInt(ch);
+    const px0 = std.math.clamp(@min(x0, x1) - @abs(nx) * hw, 0, cwf);
+    const px1 = std.math.clamp(@max(x0, x1) + @abs(nx) * hw, 0, cwf);
+    const py0 = std.math.clamp(@min(y0, y1) - @abs(ny) * hw, 0, chf);
+    const py1 = std.math.clamp(@max(y0, y1) + @abs(ny) * hw, 0, chf);
     // Scanline intervals (issue #285): the band meets scan row `iy`
     // where the center line crosses it, so the ink span is analytic —
     // no per-pixel Sutherland clip. Past this point the stroke is
@@ -372,10 +378,10 @@ pub fn strokeLine(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64,
     // whole bbox width (a cancel box clips ~400k pixel walks down
     // to its ink rows). Coverage per pixel still runs through
     // `segCoverage` unchanged, so bytes are identical.
-    const iy0: usize = @min(ch, @as(usize, @intFromFloat(@max(0, @floor(py0)))));
-    const iy1: usize = @min(ch, @as(usize, @intFromFloat(@max(0, @ceil(py1)))));
-    const ix0: usize = @min(cw, @as(usize, @intFromFloat(@max(0, @floor(px0)))));
-    const ix1: usize = @min(cw, @as(usize, @intFromFloat(@max(0, @ceil(px1)))));
+    const iy0: usize = @min(ch, @as(usize, @intFromFloat(@floor(py0))));
+    const iy1: usize = @min(ch, @as(usize, @intFromFloat(@ceil(py1))));
+    const ix0: usize = @min(cw, @as(usize, @intFromFloat(@floor(px0))));
+    const ix1: usize = @min(cw, @as(usize, @intFromFloat(@ceil(px1))));
     // Reciprocals hoisted out of the row loop (same values the old
     // code recomputed per pixel inside `segCoverage`'s clip setup).
     const inv_nx = 1 / nx;
@@ -400,12 +406,16 @@ pub fn strokeLine(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64,
         const e11 = x0 + (len - uy * (fy1 - y0)) * inv_ux;
         const e_lo = @min(@min(e00, e01), @min(e10, e11));
         const e_hi = @max(@max(e00, e01), @max(e10, e11));
+        const ix0f: f64 = @floatFromInt(ix0);
+        const ix1f: f64 = @floatFromInt(ix1);
         var sx0 = @max(c_lo, e_lo) - 1;
         var sx1 = @min(c_hi, e_hi) + 1;
-        if (sx0 < @as(f64, @floatFromInt(ix0))) sx0 = @as(f64, @floatFromInt(ix0));
-        if (sx1 > @as(f64, @floatFromInt(ix1))) sx1 = @as(f64, @floatFromInt(ix1));
-        const jx0: usize = @min(ix1, @as(usize, @intFromFloat(@max(0, @floor(sx0)))));
-        const jx1: usize = @min(ix1, @as(usize, @intFromFloat(@max(0, @ceil(sx1)))));
+        if (!std.math.isFinite(sx0)) sx0 = ix0f;
+        if (!std.math.isFinite(sx1)) sx1 = ix1f;
+        sx0 = std.math.clamp(sx0, ix0f, ix1f);
+        sx1 = std.math.clamp(sx1, 0, ix1f);
+        const jx0: usize = @min(ix1, @as(usize, @intFromFloat(@floor(sx0))));
+        const jx1: usize = @min(ix1, @as(usize, @intFromFloat(@ceil(sx1))));
         var ix = jx0;
         while (ix < jx1) : (ix += 1) {
             const fx: f64 = @floatFromInt(ix);
@@ -751,5 +761,20 @@ fn strokeLineRef(pixels: []u8, cw: usize, ch: usize, x0: f64, y0: f64, x1: f64, 
             }
         }
     }
+}
+
+test "strokeLine handles huge, NaN, and Inf coordinates without panicking" {
+    var pixels: [8 * 8 * 4]u8 = @splat(255);
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    strokeLine(&pixels, 8, 8, 1e20, 1e20, 2e20, 3e20, 2, black);
+    strokeLine(&pixels, 8, 8, -1e20, -1e20, 1e20, 2e20, 2, black);
+    strokeLine(&pixels, 8, 8, nan, 0, 5, 5, 2, black);
+    strokeLine(&pixels, 8, 8, 0, nan, 5, 5, 2, black);
+    strokeLine(&pixels, 8, 8, 0, 0, inf, 5, 2, black);
+    strokeLine(&pixels, 8, 8, 0, 0, 5, -inf, 2, black);
+    strokeLine(&pixels, 8, 8, 0, 0, 5, 5, inf, black);
+    strokeLine(&pixels, 8, 8, 0, 0, 5, 5, nan, black);
+    strokeLine(&pixels, 8, 8, -1e200, -1e200, 1e200, 1e200, 2, black);
 }
 

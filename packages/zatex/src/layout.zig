@@ -606,9 +606,7 @@ fn scaleRowGap(gap: i16, size: u16) i32 {
 /// i32 out.
 fn scale5(lc: *LayCtx, v: i64, style: parse.Style) i32 {
     const q = @divTrunc(v * @as(i64, lc.effSize(style)), 100000);
-    if (q > std.math.maxInt(i32)) return std.math.maxInt(i32);
-    if (q < std.math.minInt(i32)) return std.math.minInt(i32);
-    return @intCast(q);
+    return @intCast(std.math.clamp(q, -1_000_000, 1_000_000));
 }
 
 fn effFont(lc: *LayCtx, f: parse.FontFam) parse.FontFam {
@@ -788,14 +786,14 @@ fn layoutGroup(lc: *LayCtx, style: parse.Style, g: parse.Range) Error!u16 {
                 // runs/rules are bit-identical with more pool headroom).
                 // Tight table in script styles (KaTeX `tightSpacings`,
                 // issues #166/#168).
-                x += @divTrunc(@as(i32, symbols.glueTight(p, eff, style.isTight())) * sz, 1000);
+                x +|= @divTrunc(@as(i32, symbols.glueTight(p, eff, style.isTight())) * sz, 1000);
             }
             const b = try layoutNode(lc, style, id);
             const bb = lc.boxes[b];
             if (nparts >= 512) return error.NoSpace;
             out[nparts] = .{ .box = b, .dx = x, .dy = 0 };
             nparts += 1;
-            x += bb.w;
+            x +|= bb.w;
             if (bb.ha > ha) ha = bb.ha;
             if (bb.db > db) db = bb.db;
             prev = eff;
@@ -806,7 +804,7 @@ fn layoutGroup(lc: *LayCtx, style: parse.Style, g: parse.Range) Error!u16 {
             if (nparts >= 512) return error.NoSpace;
             out[nparts] = .{ .box = b, .dx = x, .dy = 0 };
             nparts += 1;
-            x += bb.w;
+            x +|= bb.w;
             if (bb.ha > ha) ha = bb.ha;
             if (bb.db > db) db = bb.db;
         }
@@ -2106,19 +2104,19 @@ fn layoutDelim(lc: *LayCtx, style: parse.Style, d: anytype) Error!u16 {
         // layoutFence centers grown fences on the math axis, so dy=0
         // aligns the fence center with the body axis.
         lc.bkids[s] = .{ .box = f, .dx = 0, .dy = 0 };
-        x += fb.w;
+        x +|= fb.w;
         if (fb.ha > ha) ha = fb.ha;
         if (fb.db > db) db = fb.db;
     } else {
         lc.bkids[s] = .{ .box = try emptyBox(lc), .dx = 0, .dy = 0 };
     }
     lc.bkids[s + 1] = .{ .box = body, .dx = x, .dy = 0 };
-    x += bb.w;
+    x +|= bb.w;
     if (d.right != 0) {
         const f = try layoutFence(lc, style, d.right, need, d.fixed);
         const fb = lc.boxes[f];
         lc.bkids[s + 2] = .{ .box = f, .dx = x, .dy = 0 };
-        x += fb.w;
+        x +|= fb.w;
         if (fb.ha > ha) ha = fb.ha;
         if (fb.db > db) db = fb.db;
     } else {
@@ -4274,7 +4272,7 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
                 // The mirror map (issue #97) moves the glyph origin;
                 // the backend flips the ink about that origin when
                 // the map is negating.
-                const ex = if (ec.m_neg) ec.m_off - x else x + ec.m_off;
+                const ex = if (ec.m_neg) ec.m_off -| x else x +| ec.m_off;
                 // Break runs on position gaps: expected pen must equal x.
                 // Color, raster-scale, shear, and mirror boundaries
                 // split runs too (issues #35, #31, #77, #97).
@@ -4297,7 +4295,7 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
                 if (ec.ng >= ec.glyphs.len) return error.NoSpace;
                 ec.glyphs[ec.ng] = g.glyph;
                 ec.ng += 1;
-                ec.open_x = ex + b.w;
+                ec.open_x = ex +| b.w;
             }
         },
         .kern, .empty => {},
@@ -4308,7 +4306,7 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
                 const w: u32 = if (b.w < 0) 0 else @intCast(b.w);
                 // Mirror the rect about the active axis (issue #97):
                 // [x, x+w] maps to [m_off-x-w, m_off-x].
-                const ex = if (ec.m_neg) ec.m_off - x - @as(i32, @intCast(w)) else x + ec.m_off;
+                const ex = if (ec.m_neg) ec.m_off -| x -| @as(i32, @intCast(w)) else x +| ec.m_off;
                 ec.rules[ec.nl] = .{
                     .x = ex,
                     .y = base - b.ha,
@@ -4327,7 +4325,7 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
                 ec.closeRun();
                 if (ec.nl >= ec.rules.len) return error.NoSpace;
                 const w: u32 = if (b.w < 0) 0 else @intCast(b.w);
-                const ex = if (ec.m_neg) ec.m_off - x - @as(i32, @intCast(w)) else x + ec.m_off;
+                const ex = if (ec.m_neg) ec.m_off -| x -| @as(i32, @intCast(w)) else x +| ec.m_off;
                 const dir: ir.Diag = if (ec.m_neg)
                     switch (d.dir) {
                         .up => .down,
@@ -4363,13 +4361,14 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
             const saved_neg = ec.m_neg;
             const saved_off = ec.m_off;
             if (b.isMirror()) {
-                const axis = x + @divTrunc(b.w, 2);
-                ec.m_off += if (ec.m_neg) -2 * axis else 2 * axis;
+                const axis = x +| @divTrunc(b.w, 2);
+                const twice = axis +| axis;
+                ec.m_off = if (ec.m_neg) ec.m_off -| twice else ec.m_off +| twice;
                 ec.m_neg = !ec.m_neg;
             }
             const kids = lc.bkids[r.start .. r.start + r.len];
             for (kids) |k| {
-                try emitBox(lc, ec, k.box, x + k.dx, base - k.dy);
+                try emitBox(lc, ec, k.box, x +| k.dx, base -| k.dy);
             }
             ec.m_neg = saved_neg;
             ec.m_off = saved_off;
@@ -4486,4 +4485,43 @@ test "smash preserves mirror flag and hdashline clamps rule thickness" {
     var lc2 = LayCtx.init(&pc2, p);
     const out2 = try layout(&lc2, root2, .SS, &runs_buf, &rules_big, &glyphs_buf);
     try std.testing.expect(out2.rules.len > 0);
+}
+
+test "huge includegraphics accumulation and reflectbox mirror do not overflow" {
+    const unit = "\\includegraphics[width=20000em]{a}";
+    var src_buf: [6 + 50 * unit.len]u8 = undefined;
+    @memcpy(src_buf[0..6], "\\Huge ");
+    var pos: usize = 6;
+    for (0..50) |_| {
+        @memcpy(src_buf[pos .. pos + unit.len], unit);
+        pos += unit.len;
+    }
+
+    var runs_buf: [128]ir.Run = undefined;
+    var rules_buf: [128]ir.Rule = undefined;
+    var glyphs_buf: [256]u16 = undefined;
+
+    var pc = parse.ParseCtx.init(src_buf[0..pos]);
+    const root = try parse.parse(&pc, true);
+    var lc = LayCtx.init(&pc, TestStub.provider());
+    const out = try layout(&lc, root, .D, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expect(out.width > 0);
+
+    const refl_tail = "\\reflectbox{$x$}";
+    var refl_buf: [6 + 50 * unit.len + refl_tail.len]u8 = undefined;
+    @memcpy(refl_buf[0..6], "\\Huge ");
+    var rpos: usize = 6;
+    for (0..50) |_| {
+        @memcpy(refl_buf[rpos .. rpos + unit.len], unit);
+        rpos += unit.len;
+    }
+    @memcpy(refl_buf[rpos .. rpos + refl_tail.len], refl_tail);
+    rpos += refl_tail.len;
+
+    var pc2 = parse.ParseCtx.init(refl_buf[0..rpos]);
+    const root2 = try parse.parse(&pc2, true);
+    var lc2 = LayCtx.init(&pc2, TestStub.provider());
+    const out2 = try layout(&lc2, root2, .D, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expect(out2.width > 0);
+    try std.testing.expect(out2.runs.len > 0);
 }

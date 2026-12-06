@@ -106,9 +106,13 @@ pub const Canvas = struct {
         return .{ .ctx = ctx };
     }
 
-    pub fn close(self: *Canvas) void {
+    pub fn clearFontCache(self: *Canvas) void {
         for (self.fonts[0..self.nfonts]) |e| cg.CFRelease(e.ct);
         self.nfonts = 0;
+    }
+
+    pub fn close(self: *Canvas) void {
+        self.clearFontCache();
         cg.CFRelease(self.ctx);
     }
 

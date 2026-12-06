@@ -18,6 +18,12 @@ const backend = @import("backend.zig");
 
 const contract = zatex.contract;
 
+var next_font_id = std.atomic.Value(u64).init(1);
+
+fn allocFontId() u64 {
+    return next_font_id.fetchAdd(1, .monotonic);
+}
+
 pub const Font = struct {
     pub const StackFile = struct {
         path: []const u8,
@@ -26,6 +32,7 @@ pub const Font = struct {
     };
 
     alloc: std.mem.Allocator,
+    id: u64,
     bufs: [fontstack.max_faces][]u8 = undefined,
     nbufs: usize = 0,
     stack: fontstack.Stack = .{},
@@ -34,7 +41,7 @@ pub const Font = struct {
     /// Legacy single-file host: the one face answers everything
     /// (the stack fast-paths `nfaces == 1` to the lone face).
     pub fn load(alloc: std.mem.Allocator, path: []const u8) !Font {
-        var f = Font{ .alloc = alloc };
+        var f = Font{ .alloc = alloc, .id = allocFontId() };
         errdefer f.close();
         try f.addFile(path, .lm);
         return f;
@@ -43,7 +50,7 @@ pub const Font = struct {
     /// Full fixture stack. Required entries must load; optional
     /// ones (system fallback) skip silently.
     pub fn loadStack(alloc: std.mem.Allocator, files: []const StackFile) !Font {
-        var f = Font{ .alloc = alloc };
+        var f = Font{ .alloc = alloc, .id = allocFontId() };
         errdefer f.close();
         for (files) |sf| {
             f.addFile(sf.path, sf.role) catch |e| {
