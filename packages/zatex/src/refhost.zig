@@ -42,11 +42,20 @@ const katex_faces = [_]struct { path: []const u8, role: fontstack.Role }{
     .{ .path = "fixtures/fonts/katex/KaTeX_Script-Regular.otf", .role = .script },
 };
 
-/// System-font fallback candidates (issue 8): STIX Two Math ships in
-/// the macOS Supplemental fonts; /Library/Fonts covers user installs.
+/// System-font fallback candidates (issue 8): macOS Supplemental STIX
+/// Two Math, Windows Cambria Math / Latin Modern Math, and common
+/// Linux distro font paths.
 const system_candidates = [_][]const u8{
     "/System/Library/Fonts/Supplemental/STIXTwoMath.otf",
     "/Library/Fonts/STIXTwoMath.otf",
+    "C:\\Windows\\Fonts\\cambria.ttc",
+    "C:\\Windows\\Fonts\\latinmodern-math.otf",
+    "/usr/share/fonts/opentype/stix-word/STIXTwoMath-Regular.otf",
+    "/usr/share/fonts/opentype/stix/STIXTwoMath-Regular.otf",
+    "/usr/share/fonts/STIXTwoMath-Regular.otf",
+    "/usr/share/fonts/truetype/stix/STIXTwoMath-Regular.otf",
+    "/usr/share/fonts/opentype/lm-math/latinmodern-math.otf",
+    "/usr/share/fonts/texmf/fonts/opentype/public/lm-math/latinmodern-math.otf",
 };
 
 fn layoutCase(
@@ -122,7 +131,7 @@ const Ref = struct {
         self.nbufs = 0;
     }
 
-    fn provider(self: *Ref) contract.MetricsProvider {
+    fn provider(self: *const Ref) contract.MetricsProvider {
         return self.stack.provider();
     }
 };

@@ -258,6 +258,88 @@ fn expectTags(expected: []const u8, actual: []const u8, id: []const u8) !void {
     }
 }
 
+/// Full byte-level determinism check for two independent `layoutDiag` calls.
+fn expectSameLayout(a: zatex.ir.Layout, b: zatex.ir.Layout, id: []const u8) !void {
+    if (a.width != b.width or a.height_above != b.height_above or
+        a.depth_below != b.depth_below or a.runs.len != b.runs.len or
+        a.rules.len != b.rules.len)
+    {
+        std.debug.print("\nnondeterministic layout [{s}]\n", .{id});
+        return error.TestUnexpectedResult;
+    }
+    for (a.runs, b.runs) |x, y| {
+        if (x.font_id != y.font_id or x.size_units != y.size_units or
+            x.x != y.x or x.baseline_y != y.baseline_y or
+            x.color != y.color or x.x_scale != y.x_scale or
+            x.x_shear != y.x_shear or x.mirrored != y.mirrored or
+            !std.mem.eql(u16, x.glyphs, y.glyphs))
+        {
+            std.debug.print("\nnondeterministic run [{s}]\n", .{id});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for (a.rules, b.rules) |x, y| {
+        if (!std.meta.eql(x, y)) {
+            std.debug.print("\nnondeterministic rule [{s}]\n", .{id});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Structural sanity check on an accepted layout: catches wrapped/overflowed
+/// extents (u32 underflow from negative widths), empty glyph runs, and
+/// degenerate zero-size runs/rules.
+fn expectValidLayout(l: zatex.ir.Layout, id: []const u8) !void {
+    const max_sane_dim: u32 = 100_000_000;
+    if (l.width > max_sane_dim or l.height_above > max_sane_dim or l.depth_below > max_sane_dim) {
+        std.debug.print(
+            "\ninvalid/overflowed layout dims [{s}]: w={d} ha={d} db={d}\n",
+            .{ id, l.width, l.height_above, l.depth_below },
+        );
+        return error.TestUnexpectedResult;
+    }
+    for (l.runs) |r| {
+        if (r.glyphs.len == 0 or r.size_units == 0 or r.x_scale == 0) {
+            std.debug.print(
+                "\ninvalid run [{s}]: glyphs={d} size={d} x_scale={d}\n",
+                .{ id, r.glyphs.len, r.size_units, r.x_scale },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+    for (l.rules) |r| {
+        if (r.w == 0 or (r.diag == .none and r.h == 0)) {
+            std.debug.print(
+                "\ninvalid rule [{s}]: w={d} h={d}\n",
+                .{ id, r.w, r.h },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// True when normalized MathML tags contain a visible leaf element (`mi`,
+/// `mn`, `mo`, `mtext`) and the source does not use an intentionally
+/// zero-width / negative-space / invisible construct.
+fn expectsPositiveWidth(tex: []const u8, norm_tags: []const u8) bool {
+    const has_leaf = std.mem.indexOf(u8, norm_tags, "mi") != null or
+        std.mem.indexOf(u8, norm_tags, "mn") != null or
+        std.mem.indexOf(u8, norm_tags, "mo") != null or
+        std.mem.indexOf(u8, norm_tags, "mtext") != null;
+    if (!has_leaf) return false;
+    const zero_width_cmds = [_][]const u8{
+        "\\llap",     "\\rlap",     "\\clap",
+        "\\mathllap", "\\mathrlap", "\\mathclap",
+        "\\vphantom", "\\kern",     "\\mkern",
+        "\\hspace",   "\\mspace",   "\\!",
+        "\\negthinspace", "\\negmedspace", "\\negthickspace",
+    };
+    for (zero_width_cmds) |cmd| {
+        if (std.mem.indexOf(u8, tex, cmd) != null) return false;
+    }
+    return true;
+}
+
 test "sweep agreement with pinned KaTeX" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -288,6 +370,9 @@ test "sweep agreement with pinned KaTeX" {
     var runs: [1024]zatex.ir.Run = undefined;
     var rules: [128]zatex.ir.Rule = undefined;
     var glyphs: [8192]u16 = undefined;
+    var runs2: [1024]zatex.ir.Run = undefined;
+    var rules2: [128]zatex.ir.Rule = undefined;
+    var glyphs2: [8192]u16 = undefined;
     var mbuf: [65536]u8 = undefined;
     var kbuf: [65536]u8 = undefined;
     var abuf: [65536]u8 = undefined;
@@ -332,16 +417,18 @@ test "sweep agreement with pinned KaTeX" {
             const kn = normTags(kmath, &kbuf);
             const an = normTags(mine, &abuf);
             try expectTags(kbuf[0..kn], abuf[0..an], id);
-            // Issue #20: the atom grid also pins stub-provider IR
-            // widths — every grid row lays out nonempty (no spacing
-            // collapse) and deterministically.
-            if (std.mem.startsWith(u8, id, "atomgrid-")) {
-                try std.testing.expect(l1.width > 0);
-                var diag2 = zatex.Diag.empty();
-                const l2 = try zatex.layoutDiag(tex, opts, prov, &runs, &rules, &glyphs, &diag2);
-                try std.testing.expectEqual(l1.width, l2.width);
-                try std.testing.expectEqual(l1.runs.len, l2.runs.len);
-                try std.testing.expectEqual(l1.rules.len, l2.rules.len);
+            // Every accepted sweep row must produce a valid, deterministic
+            // layout (second independent call into separate buffers agrees
+            // byte-for-byte on dims, runs, glyphs, and rules).
+            try expectValidLayout(l1, id);
+            var diag2 = zatex.Diag.empty();
+            const l2 = try zatex.layoutDiag(tex, opts, prov, &runs2, &rules2, &glyphs2, &diag2);
+            try expectSameLayout(l1, l2, id);
+            if (std.mem.startsWith(u8, id, "atomgrid-") or expectsPositiveWidth(tex, abuf[0..an])) {
+                if (l1.width == 0) {
+                    std.debug.print("\nunexpected zero-width layout [{s}]: {s}\n", .{ id, tex });
+                    return error.TestUnexpectedResult;
+                }
             }
             n_ok += 1;
         } else |e| {

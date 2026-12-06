@@ -8,6 +8,16 @@ const zatex = @import("zatex");
 const cff = @import("cff");
 const outlines_mod = @import("outlines.zig");
 
+/// Opt-in SVG rendering options. All fields default to `false` so
+/// `renderLayout` / `render` stay byte-identical to the golden SVGs.
+pub const RenderOptions = struct {
+    /// Emit `currentColor` for ambient ink and rules instead of `#000000`.
+    current_color: bool = false,
+    /// Emit inline baseline alignment attributes (`style="vertical-align:..."`
+    /// and `data-depth="..."`) on `<svg>` for inline HTML/EPUB alignment.
+    emit_baseline: bool = false,
+};
+
 /// Walk `layout` into a standalone SVG document in `out`: shift-fit
 /// the viewport, `skeletonHead`, rules loop, runs loop, `</svg>`.
 /// `segs` is the single outline scratch shared by the draw walk and
@@ -20,8 +30,19 @@ pub fn renderLayout(
     segs: []cff.Seg,
     out: []u8,
 ) zatex.LayoutError![]u8 {
+    return renderLayoutWithOptions(layout, ol, segs, out, .{});
+}
+
+/// Like `renderLayout`, with opt-in `RenderOptions`.
+pub fn renderLayoutWithOptions(
+    layout: zatex.ir.Layout,
+    ol: outlines_mod.Outlines,
+    segs: []cff.Seg,
+    out: []u8,
+    opts: RenderOptions,
+) zatex.LayoutError![]u8 {
     var w = W{ .buf = out };
-    return renderLayoutW(layout, ol, segs, &w);
+    return renderLayoutW(layout, ol, segs, &w, opts);
 }
 
 /// Byte count the layout renders to: the same walk as
@@ -33,8 +54,18 @@ pub fn measureLayout(
     ol: outlines_mod.Outlines,
     segs: []cff.Seg,
 ) zatex.LayoutError!usize {
+    return measureLayoutWithOptions(layout, ol, segs, .{});
+}
+
+/// Like `measureLayout`, with opt-in `RenderOptions`.
+pub fn measureLayoutWithOptions(
+    layout: zatex.ir.Layout,
+    ol: outlines_mod.Outlines,
+    segs: []cff.Seg,
+    opts: RenderOptions,
+) zatex.LayoutError!usize {
     var w = W{ .buf = &.{}, .measure = true };
-    _ = try renderLayoutW(layout, ol, segs, &w);
+    _ = try renderLayoutW(layout, ol, segs, &w, opts);
     return w.total;
 }
 
@@ -43,6 +74,7 @@ fn renderLayoutW(
     ol: outlines_mod.Outlines,
     segs: []cff.Seg,
     w: *W,
+    opts: RenderOptions,
 ) zatex.LayoutError![]u8 {
     // Per-render glyph cache (issue #282): the fused shift pass warms
     // it (one outline parse per distinct glyph), the runs loop reuses
@@ -61,6 +93,7 @@ fn renderLayoutW(
     const top = topShiftUnits(layout.rules);
     const bottom = bottomShiftUnits(layout.rules, box_h);
     const total_h = satI32(@as(i64, box_h) + @as(i64, top) + @as(i64, bottom));
+    const depth_total = satI32(@as(i64, layout.depth_below) + @as(i64, bottom));
     const neg_top = satI32(-@as(i64, top));
     w.skeletonHead(
         satI32(-@as(i64, sh.left)),
@@ -69,9 +102,11 @@ fn renderLayoutW(
         total_h,
         @as(f64, @floatFromInt(total_w)) / 1000.0,
         @as(f64, @floatFromInt(total_h)) / 1000.0,
+        @as(f64, @floatFromInt(depth_total)) / 1000.0,
+        opts,
     );
     for (layout.rules) |r| {
-        if (r.diag == .none) emitRule(w, r);
+        if (r.diag == .none) emitRule(w, r, opts.current_color);
     }
     for (layout.runs) |run| emitRun(w, ol, &cache, segs, run);
     // Cancel strikes paint over the body (pinned 0.18.7 `enclose.ts`:
@@ -79,7 +114,7 @@ fn renderLayoutW(
     // overlap ink and stay underneath (a colorbox background must not
     // cover its content).
     for (layout.rules) |r| {
-        if (r.diag != .none) emitRule(w, r);
+        if (r.diag != .none) emitRule(w, r, opts.current_color);
     }
     w.str("</svg>");
     if (w.overflow) return error.NoSpace;
@@ -109,9 +144,26 @@ pub fn render(
     out: []u8,
     diag: *zatex.Diag,
 ) zatex.LayoutError![]u8 {
+    return renderWithOptions(source, options, .{}, prov, ol, runs, rules, glyphs, segs, out, diag);
+}
+
+/// Like `render`, with opt-in `RenderOptions`.
+pub fn renderWithOptions(
+    source: []const u8,
+    options: zatex.LayoutOptions,
+    svg_options: RenderOptions,
+    prov: zatex.MetricsProvider,
+    ol: outlines_mod.Outlines,
+    runs: []zatex.ir.Run,
+    rules: []zatex.ir.Rule,
+    glyphs: []u16,
+    segs: []cff.Seg,
+    out: []u8,
+    diag: *zatex.Diag,
+) zatex.LayoutError![]u8 {
     if (source.len > zatex.max_input_len) return error.TooLong;
     const layout = zatex.layoutDiag(source, options, prov, runs, rules, glyphs, diag) catch |err| return mapErr(err);
-    return renderLayout(layout, ol, segs, out) catch |err| return mapErr(err);
+    return renderLayoutWithOptions(layout, ol, segs, out, svg_options) catch |err| return mapErr(err);
 }
 
 /// Boundary error mapping: the reserved `OutOfMemory` (the core and
@@ -241,7 +293,17 @@ const W = struct {
 
     /// `<svg … viewBox="minX minY totalW totalH" width="w_em em" …>` open tag.
     /// Width/height arrive as `units / 1000` through `num`.
-    fn skeletonHead(self: *W, minX: i32, minY: i32, totalW: i32, totalH: i32, w_em: f64, h_em: f64) void {
+    fn skeletonHead(
+        self: *W,
+        minX: i32,
+        minY: i32,
+        totalW: i32,
+        totalH: i32,
+        w_em: f64,
+        h_em: f64,
+        depth_em: f64,
+        opts: RenderOptions,
+    ) void {
         self.str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"");
         self.int(minX);
         self.byte(' ');
@@ -254,7 +316,18 @@ const W = struct {
         self.num(w_em);
         self.str("em\" height=\"");
         self.num(h_em);
-        self.str("em\">");
+        self.str("em\"");
+        if (opts.current_color) {
+            self.str(" fill=\"currentColor\"");
+        }
+        if (opts.emit_baseline) {
+            self.str(" style=\"vertical-align:");
+            self.num(-depth_em);
+            self.str("em\" data-depth=\"");
+            self.num(depth_em);
+            self.str("em\"");
+        }
+        self.byte('>');
     }
 
     fn done(self: *W) []u8 {
@@ -291,8 +364,9 @@ fn stepPen(x_units: i64, adv1000: i32, run: zatex.ir.Run) i64 {
 /// One rule: filled integer rect, or a butt-cap diagonal across the
 /// rect (`up`: bottom-left to top-right; `down`: top-left to
 /// bottom-right). Core and SVG are both y-down, so no flip.
-fn emitRule(w: *W, r: zatex.ir.Rule) void {
+fn emitRule(w: *W, r: zatex.ir.Rule, current_color: bool) void {
     const p = paintOf(r.color);
+    const use_current = current_color and r.color == null;
     if (r.diag == .none) {
         w.str("<rect x=\"");
         w.int(r.x);
@@ -303,7 +377,7 @@ fn emitRule(w: *W, r: zatex.ir.Rule) void {
         w.str("\" height=\"");
         w.uint(r.h);
         w.str("\" fill=\"");
-        w.hexColor(p.rgb);
+        if (use_current) w.str("currentColor") else w.hexColor(p.rgb);
         w.byte('"');
         if (p.a != 0xFF) {
             w.str(" fill-opacity=\"");
@@ -325,7 +399,7 @@ fn emitRule(w: *W, r: zatex.ir.Rule) void {
     w.str("\" y2=\"");
     w.int(if (up) r.y else y2);
     w.str("\" stroke=\"");
-    w.hexColor(p.rgb);
+    if (use_current) w.str("currentColor") else w.hexColor(p.rgb);
     w.byte('"');
     if (p.a != 0xFF) {
         w.str(" stroke-opacity=\"");
@@ -344,18 +418,19 @@ fn emitRule(w: *W, r: zatex.ir.Rule) void {
 /// Direct-mapped 16-entry array keyed on the unified glyph id (the
 /// #159 memo precedent: collisions only evict, the key is always
 /// validated, so output is bit-identical). Each entry holds the
-/// advance, the units-per-em, the thousandths ink box, and the parsed
-/// segments (copied in, so hook-owned static slices are safe to keep).
-/// Stack-local in `renderLayout`; zero heap allocation.
+/// advance, the units-per-em, the thousandths ink box, and a slice
+/// index into a shared stack-local segment pool (copied in, so
+/// hook-owned static slices are safe to keep). Stack-local in
+/// `renderLayout`; zero heap allocation.
 ///
-/// Segment cap: 128 per entry (~9 KiB each). The probed KaTeX faces
-/// peak at 146 segments (one glyph overflows); anything larger — the
-/// Latin Modern giants included — bypasses the segment store and
-/// parses per occurrence exactly like before, while its advance/upm/
-/// ink stay cached. Bypass glyphs are bit-identical by construction
-/// (same hooks, same values, only fewer calls for the cached parts).
+/// Shared segment pool: 256 segments (~18 KiB total vs ~148 KiB with
+/// per-slot arrays). Outlines that do not fit the remaining pool
+/// space bypass the segment store and parse per occurrence exactly
+/// like before, while their advance/upm/ink stay cached. Bypass
+/// glyphs are bit-identical by construction (same hooks, same
+/// values, only fewer calls for the cached parts).
 const cache_slots: usize = 16;
-const cache_segs: usize = 128;
+const cache_pool_segs: usize = 256;
 
 const CacheEntry = struct {
     used: bool = false,
@@ -364,12 +439,14 @@ const CacheEntry = struct {
     upm: u16 = 0,
     ink: [4]i32 = .{ 0, 0, 0, 0 },
     has_segs: bool = false,
-    nsegs: usize = 0,
-    segs: [cache_segs]cff.Seg = undefined,
+    seg_off: u16 = 0,
+    seg_len: u16 = 0,
 };
 
 const GlyphCache = struct {
     entries: [cache_slots]CacheEntry = [_]CacheEntry{.{}} ** cache_slots,
+    pool_used: usize = 0,
+    pool: [cache_pool_segs]cff.Seg = undefined,
 
     /// Cached metrics + segments for one glyph. Misses query each
     /// hook at most once and fill the slot:
@@ -377,10 +454,11 @@ const GlyphCache = struct {
     ///   the walks would read per occurrence, so shifts stay
     ///   bit-identical even for seams whose ink box is not derived
     ///   from the served segments).
-    /// - the outline then parses once into the slot for the draw loop
-    ///   (null or over-cap outlines skip the segment store and parse
-    ///   per occurrence, as before; empty outlines store nothing —
-    ///   a full parse would bbox to null and report zero ink too).
+    /// - the outline then parses once into the shared pool for the
+    ///   draw loop (null or over-cap outlines skip the segment store
+    ///   and parse per occurrence, as before; empty outlines store
+    ///   nothing — a full parse would bbox to null and report zero
+    ///   ink too).
     fn lookup(self: *GlyphCache, ol: outlines_mod.Outlines, scratch: []cff.Seg, g: u16) *CacheEntry {
         const slot = @as(usize, g) % cache_slots;
         const e = &self.entries[slot];
@@ -391,22 +469,24 @@ const GlyphCache = struct {
         e.upm = ol.upmOf(ol.ptr, g);
         e.ink = ol.inkThou(ol.ptr, g, scratch);
         e.has_segs = false;
-        e.nsegs = 0;
+        e.seg_off = 0;
+        e.seg_len = 0;
         if (e.upm == 0) return e;
-        const got = ol.glyphSegs(ol.ptr, g, &e.segs) orelse return e;
-        if (got.len == 0 or got.len > cache_segs) return e;
-        // Hook-owned slices (stubs serve statics) must be copied: the
-        // file impl already wrote into `e.segs` (self-copy), anything
-        // else lands there now. Lengths match, so this is exact.
-        if (got.ptr != e.segs[0..].ptr) @memcpy(e.segs[0..got.len], got);
-        e.nsegs = got.len;
+        const avail = cache_pool_segs - self.pool_used;
+        if (avail == 0) return e;
+        const got = ol.glyphSegs(ol.ptr, g, scratch) orelse return e;
+        if (got.len == 0 or got.len > avail) return e;
+        @memcpy(self.pool[self.pool_used .. self.pool_used + got.len], got);
+        e.seg_off = @intCast(self.pool_used);
+        e.seg_len = @intCast(got.len);
+        self.pool_used += got.len;
         e.has_segs = true;
         return e;
     }
 
     fn cachedSegs(self: *GlyphCache, ol: outlines_mod.Outlines, scratch: []cff.Seg, g: u16) ?[]const cff.Seg {
         const e = self.lookup(ol, scratch, g);
-        if (e.has_segs) return e.segs[0..e.nsegs];
+        if (e.has_segs) return self.pool[e.seg_off .. e.seg_off + e.seg_len];
         return ol.glyphSegs(ol.ptr, g, scratch);
     }
 };
@@ -1058,15 +1138,78 @@ test "num formats fixed 2-decimal stripped" {
 }
 
 test "skeleton wraps body with integer viewBox" {
-    // head(minX, minY, totalW, totalH, w_em, h_em) then body then "</svg>"
+    // head(minX, minY, totalW, totalH, w_em, h_em, depth_em, opts) then body then "</svg>"
     var buf: [256]u8 = undefined;
     var w = W{ .buf = &buf };
-    w.skeletonHead(-550, 0, 1050, 900, 1.05, 0.9);
+    w.skeletonHead(-550, 0, 1050, 900, 1.05, 0.9, 0.2, .{});
     w.str("<rect/>");
     w.str("</svg>");
     try std.testing.expectEqualStrings(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-550 0 1050 900\" width=\"1.05em\" height=\"0.9em\"><rect/></svg>",
         w.done());
+}
+
+test "current_color uses currentColor for ambient ink and rules, keeps explicit colors" {
+    const runs = [_]zatex.ir.Run{
+        .{ .font_id = 0, .size_units = 1000, .x = 100, .baseline_y = 200, .glyphs = &[_]u16{'x'} },
+        .{ .font_id = 0, .size_units = 1000, .x = 100, .baseline_y = 200, .glyphs = &[_]u16{'x'}, .color = 0xFF0000FF },
+    };
+    const rules = [_]zatex.ir.Rule{
+        .{ .x = 10, .y = 20, .w = 100, .h = 40 },
+        .{ .x = 0, .y = 0, .w = 50, .h = 50, .diag = .up, .thick = 8 },
+        .{ .x = 0, .y = 0, .w = 50, .h = 50, .color = 0x00FF00FF, .diag = .down, .thick = 8 },
+        .{ .x = 5, .y = 5, .w = 10, .h = 10, .color = 0x000000FF },
+    };
+    const l = zatex.ir.Layout{ .width = 1000, .height_above = 800, .depth_below = 200, .runs = &runs, .rules = &rules };
+    var segs: [8]cff.Seg = undefined;
+    var out: [4096]u8 = undefined;
+    const opts = RenderOptions{ .current_color = true };
+    const n = try measureLayoutWithOptions(l, stubOutlines(), &segs, opts);
+    const got = try renderLayoutWithOptions(l, stubOutlines(), &segs, &out, opts);
+    try std.testing.expectEqual(got.len, n);
+    // Root carries fill="currentColor" so ambient <path> inherits it.
+    try std.testing.expect(std.mem.indexOf(u8, got, "height=\"1em\" fill=\"currentColor\">") != null);
+    // Ambient rect and diag line use currentColor instead of #000000.
+    try std.testing.expect(std.mem.indexOf(u8, got, "<rect x=\"10\" y=\"20\" width=\"100\" height=\"40\" fill=\"currentColor\"/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "stroke=\"currentColor\" stroke-width=\"8\"") != null);
+    // Explicit colors (including explicit black) stay hex.
+    try std.testing.expect(std.mem.indexOf(u8, got, "<g fill=\"#ff0000\"><path") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "stroke=\"#00ff00\" stroke-width=\"8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "<rect x=\"5\" y=\"5\" width=\"10\" height=\"10\" fill=\"#000000\"/>") != null);
+}
+
+test "emit_baseline outputs vertical-align and data-depth including bottom rule overhang" {
+    var segs: [8]cff.Seg = undefined;
+    var out: [2048]u8 = undefined;
+    const opts = RenderOptions{ .emit_baseline = true };
+
+    // Positive depth_below = 250 -> vertical-align:-0.25em, data-depth="0.25em".
+    {
+        const l = zatex.ir.Layout{ .width = 500, .height_above = 750, .depth_below = 250, .runs = &.{}, .rules = &.{} };
+        const n = try measureLayoutWithOptions(l, stubOutlines(), &segs, opts);
+        const got = try renderLayoutWithOptions(l, stubOutlines(), &segs, &out, opts);
+        try std.testing.expectEqual(got.len, n);
+        try std.testing.expect(std.mem.indexOf(u8, got, "style=\"vertical-align:-0.25em\" data-depth=\"0.25em\">") != null);
+    }
+
+    // Zero depth_below -> vertical-align:0em, data-depth="0em" (never -0em).
+    {
+        const l = zatex.ir.Layout{ .width = 500, .height_above = 750, .depth_below = 0, .runs = &.{}, .rules = &.{} };
+        const got = try renderLayoutWithOptions(l, stubOutlines(), &segs, &out, opts);
+        try std.testing.expect(std.mem.indexOf(u8, got, "style=\"vertical-align:0em\" data-depth=\"0em\">") != null);
+    }
+
+    // Bottom rule overhang (+200 past box_h=500) adds to depth (100 + 200 = 300 -> 0.3em).
+    {
+        const rules = [_]zatex.ir.Rule{.{ .x = 0, .y = 0, .w = 500, .h = 700, .diag = .up, .thick = 40 }};
+        const l = zatex.ir.Layout{ .width = 500, .height_above = 400, .depth_below = 100, .runs = &.{}, .rules = &rules };
+        const got = try renderLayoutWithOptions(l, stubOutlines(), &segs, &out, opts);
+        try std.testing.expect(std.mem.indexOf(u8, got, "style=\"vertical-align:-0.3em\" data-depth=\"0.3em\">") != null);
+    }
+}
+
+test "GlyphCache stack footprint stays compact" {
+    try std.testing.expect(@sizeOf(GlyphCache) <= 24 * 1024);
 }
 
 test "paintOf splits color and defaults null to black" {

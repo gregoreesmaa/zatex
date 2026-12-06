@@ -164,7 +164,11 @@ pub fn main(min: std.process.Init.Minimal) !void {
     try w.print("],\"rules\":[", .{});
     for (l.rules, 0..) |ru, i| {
         if (i > 0) try w.print(",", .{});
-        try w.print("{{\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d}}}", .{ ru.x, ru.y, ru.w, ru.h });
+        try w.print("{{\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d}", .{ ru.x, ru.y, ru.w, ru.h });
+        if (ru.color) |c| try w.print(",\"color\":{d}", .{c});
+        if (ru.diag != .none) try w.print(",\"diag\":\"{s}\"", .{@tagName(ru.diag)});
+        if (ru.thick != 0) try w.print(",\"thick\":{d}", .{ru.thick});
+        try w.print("}}", .{});
     }
     try w.print("]}}\n", .{});
     const written = w.buffered();

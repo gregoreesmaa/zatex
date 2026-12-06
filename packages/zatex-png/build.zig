@@ -179,11 +179,14 @@ pub fn build(b: *std.Build) void {
     // every host; OS-gated tests skip themselves elsewhere. The files
     // import build_options + sibling backends only, so the roots below
     // stay link-clean on all hosts (Windows-only GDI calls prune at
-    // comptime; FreeType/fontconfig bind at runtime via dlopen).
-    for ([_]struct { name: []const u8, file: []const u8 }{
-        .{ .name = "zatex_png_win", .file = "src/windows_backend.zig" },
-        .{ .name = "zatex_png_linux", .file = "src/linux_backend.zig" },
+    // comptime; FreeType/fontconfig bind at runtime via dlopen, which
+    // std.DynLib only implements on POSIX/Linux so linux_backend is
+    // gated to Linux targets).
+    for ([_]struct { name: []const u8, file: []const u8, linux_only: bool }{
+        .{ .name = "zatex_png_win", .file = "src/windows_backend.zig", .linux_only = false },
+        .{ .name = "zatex_png_linux", .file = "src/linux_backend.zig", .linux_only = true },
     }) |m| {
+        if (m.linux_only and tag != .linux) continue;
         const nmod = b.addModule(m.name, .{
             .root_source_file = b.path(m.file),
             .target = target,

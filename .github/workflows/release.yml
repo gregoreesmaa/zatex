@@ -45,8 +45,31 @@ permissions:
   contents: write
 
 jobs:
+  # Tag-vs-version guard (issue #15): fail fast if the pushed `v*` tag
+  # disagrees with `packages/zatex/build.zig.zon`'s `.version` field.
+  verify-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches packages/zatex/build.zig.zon version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VER="${TAG#v}"
+          ZON_VER="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' packages/zatex/build.zig.zon | head -n 1)"
+          if [ -z "$ZON_VER" ]; then
+            echo "FAIL: could not parse .version from packages/zatex/build.zig.zon" >&2
+            exit 1
+          fi
+          if [ "$TAG_VER" != "$ZON_VER" ]; then
+            echo "FAIL: release tag ${TAG} (${TAG_VER}) does not match packages/zatex/build.zig.zon version (${ZON_VER})" >&2
+            exit 1
+          fi
+          echo "Tag version check OK: ${TAG} == v${ZON_VER}"
+        shell: bash
+
   # Libraries + zatex-svg CLI: backend-free, cross-built from ubuntu.
   libs:
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -120,6 +143,42 @@ jobs:
                 "$GITHUB_WORKSPACE/dist/zatex-svg-${TAG}-${T}"
               ;;
           esac
+
+          # Per-target archive (issue #15): `lib/` + `include/zatex.h` +
+          # `include/zatex_mathml.h` (+ `include/zatex_fileprovider.h`)
+          # alongside the flat assets so hosts like `read` can download
+          # a single archive without renaming headers.
+          STAGE="$GITHUB_WORKSPACE/archive-${T}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/lib" "$STAGE/include"
+          cp "packages/zatex/src/zatex.h" "$STAGE/include/zatex.h"
+          cp "packages/zatex/src/zatex_fileprovider.h" "$STAGE/include/zatex_fileprovider.h"
+          cp "packages/zatex-mathml/src/zatex_mathml.h" "$STAGE/include/zatex_mathml.h"
+          case "$T" in
+            *-windows)
+              cp "packages/zatex/zig-out/lib/zatex_static.lib" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/zatex.lib" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/bin/zatex.dll" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/zatex_mathml_static.lib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/zatex_mathml.lib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/bin/zatex_mathml.dll" "$STAGE/lib/"
+              (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.zip" lib include)
+              ;;
+            *-macos)
+              cp "packages/zatex/zig-out/lib/libzatex.a" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/libzatex.dylib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.a" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.dylib" "$STAGE/lib/"
+              tar -czf "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.tar.gz" -C "$STAGE" lib include
+              ;;
+            *-linux)
+              cp "packages/zatex/zig-out/lib/libzatex.a" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/libzatex.so" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.a" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.so" "$STAGE/lib/"
+              tar -czf "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.tar.gz" -C "$STAGE" lib include
+              ;;
+          esac
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
@@ -129,6 +188,7 @@ jobs:
   # zatex-png CLI for Linux/Windows: software backend (libc-only),
   # cross-built from ubuntu alongside the libs.
   png-cross:
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -160,6 +220,42 @@ jobs:
             *) cp "packages/zatex-png/zig-out/bin/zatex-png" \
               "$GITHUB_WORKSPACE/dist/zatex-png-${TAG}-${T}" ;;
           esac
+
+          # Per-target archive (issue #15): `lib/` + `include/zatex.h` +
+          # `include/zatex_mathml.h` (+ `include/zatex_fileprovider.h`)
+          # alongside the flat assets so hosts like `read` can download
+          # a single archive without renaming headers.
+          STAGE="$GITHUB_WORKSPACE/archive-${T}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/lib" "$STAGE/include"
+          cp "packages/zatex/src/zatex.h" "$STAGE/include/zatex.h"
+          cp "packages/zatex/src/zatex_fileprovider.h" "$STAGE/include/zatex_fileprovider.h"
+          cp "packages/zatex-mathml/src/zatex_mathml.h" "$STAGE/include/zatex_mathml.h"
+          case "$T" in
+            *-windows)
+              cp "packages/zatex/zig-out/lib/zatex_static.lib" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/zatex.lib" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/bin/zatex.dll" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/zatex_mathml_static.lib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/zatex_mathml.lib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/bin/zatex_mathml.dll" "$STAGE/lib/"
+              (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.zip" lib include)
+              ;;
+            *-macos)
+              cp "packages/zatex/zig-out/lib/libzatex.a" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/libzatex.dylib" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.a" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.dylib" "$STAGE/lib/"
+              tar -czf "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.tar.gz" -C "$STAGE" lib include
+              ;;
+            *-linux)
+              cp "packages/zatex/zig-out/lib/libzatex.a" "$STAGE/lib/"
+              cp "packages/zatex/zig-out/lib/libzatex.so" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.a" "$STAGE/lib/"
+              cp "packages/zatex-mathml/zig-out/lib/libzatex_mathml.so" "$STAGE/lib/"
+              tar -czf "$GITHUB_WORKSPACE/dist/zatex-${TAG}-${T}.tar.gz" -C "$STAGE" lib include
+              ;;
+          esac
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
@@ -174,6 +270,7 @@ jobs:
   # derives the asset's `<target>` infix from the runner arch. Only
   # the runner's own arch ships (today: aarch64-macos on macos-14).
   png-macos:
+    needs: [verify-tag]
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -202,6 +299,7 @@ jobs:
 
   # C headers (identical on every target — staged once).
   headers:
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

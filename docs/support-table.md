@@ -117,7 +117,7 @@ fetched pixels. Neither row claims pixels the core cannot produce.
 
 | `\~` | accept | goldens: text, textaccent |
 
-| `\\ ` | accept | goldens: matrix, aligned, alignedat, array-row-size, newline-size; `\\[size]` row gap (`\cr`/spaced break take none) |
+| `\\ ` | accept | goldens: matrix, aligned, alignedat, array-row-size, newline-size |
 
 | `^` | accept | goldens: boxed, braces, demo-cauchy, atomgrid, flite-euler, rej-malf-sup |
 
@@ -207,7 +207,7 @@ fetched pixels. Neither row claims pixels the core cannot produce.
 
 | `\array` | unsup | goldens: rej-unsup-array |
 
-| `\arraystretch` | accept | goldens: array, def, aligned, array-stretch; scales row gaps, invalid rejects |
+| `\arraystretch` | accept | goldens: array, def, aligned, array-stretch |
 
 | `\Arrowvert` | unsup | goldens: rej-unsup-arrowvert |
 

@@ -14,8 +14,8 @@ behaviors. KaTeX 0.18.7 is the reference throughout.
 
 ## Sweep accept set (verified)
 
-- Corpus: `tools/katex/corpus.json` — 1586 rows (1325 accept, 261 reject).
-- Goldens: `packages/zatex/goldens/katex_sweep.json` — 1586 cases.
+- Corpus: `tools/katex/corpus.json` — 1642 rows (1358 accept, 284 reject).
+- Goldens: `packages/zatex/goldens/katex_sweep.json` — 1642 cases.
 - Table audit (`node audit.mjs` in `tools/katex`): 0 hard errors,
   123/123 `unsup` rows own reject rows, every QA-class sweep id has a
   table owner.
@@ -23,7 +23,7 @@ behaviors. KaTeX 0.18.7 is the reference throughout.
   271/271 tests pass, including the pinned-KaTeX differential sweep
   (`parity.zig`: accept/reject agreement, reject-position equality,
   MathML tag-sequence agreement per `docs/tolerance.md`).
-- Table status counts: 1013 `accept`, 127 `unsup`/`err-parity`
+- Table status counts: 1025 `accept`, 127 `unsup`/`err-parity`
   (intentional rejects with reject-row evidence), 0 `TODO`. The
   audit is clean and the suite is green, so the mirror needs no
   regeneration beyond its normal flow.
@@ -50,8 +50,8 @@ behaviors. KaTeX 0.18.7 is the reference throughout.
 
 - `ParseError` parity holds: every failure is `LayoutError.Invalid`
   with `Diag{offset, message}` — byte offset plus static message —
-  and reject positions equal KaTeX's (`tolerance.md`, modulo the 24
-  declared `katex_only` divergences, each asserted exactly: 22
+  and reject positions equal KaTeX's (`tolerance.md`, modulo the 25
+  declared `katex_only` divergences, each asserted exactly: 23
   reject-position divergences plus `deep-nest` and `verb-in-macro`,
   which pinned KaTeX accepts).
 - Messages are static by contract (no allocation, no source echo):

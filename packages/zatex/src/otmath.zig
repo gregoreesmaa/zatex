@@ -63,12 +63,18 @@ pub const Font = struct {
     upm: u16,
     num_glyphs: u16,
     cmap_off: usize,
+    cmap12_off: usize, // 0 when absent
+    cmap4_off: usize, // 0 when absent
     hmtx_off: usize,
     hmetrics: u16,
     math_off: usize, // 0 when the font has no MATH table
     const_off: usize, // MathConstants origin (valid iff math_off != 0)
     glyph_info_off: usize,
     variants_off: usize,
+    loca_off: usize, // 0 when absent
+    glyf_off: usize, // 0 when absent
+    glyf_len: usize, // 0 when absent or unspecified
+    index_to_loc_format: i16, // 0 = short loca, 1 = long loca, -1 = unavailable
 };
 
 fn u16be(b: []const u8, off: usize) Error!u16 {
@@ -86,16 +92,30 @@ fn u32be(b: []const u8, off: usize) Error!u32 {
         (@as(u32, b[off + 2]) << 8) | b[off + 3];
 }
 
-fn tableOff(bytes: []const u8, want: u32) Error!usize {
+const TableEntry = struct {
+    off: usize,
+    len: usize,
+};
+
+fn tableEntry(bytes: []const u8, want: u32) Error!TableEntry {
     if (bytes.len < 12) return error.Truncated;
     const n = try u16be(bytes, 4);
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const base = 12 + i * 16;
         if (base + 16 > bytes.len) return error.Truncated;
-        if (try u32be(bytes, base) == want) return try u32be(bytes, base + 8);
+        if (try u32be(bytes, base) == want) {
+            return .{
+                .off = try u32be(bytes, base + 8),
+                .len = try u32be(bytes, base + 12),
+            };
+        }
     }
     return error.UnsupportedTable;
+}
+
+fn tableOff(bytes: []const u8, want: u32) Error!usize {
+    return (try tableEntry(bytes, want)).off;
 }
 
 fn tag(a: u8, b: u8, c: u8, d: u8) u32 {
@@ -136,17 +156,61 @@ pub fn load(bytes: []const u8) Error!Font {
             }
         }
     } else |_| {}
+    var cmap12_off: usize = 0;
+    var cmap4_off: usize = 0;
+    if (u16be(bytes, cmap + 2)) |ncmap| {
+        var i: usize = 0;
+        while (i < ncmap) : (i += 1) {
+            const rec = cmap + 4 + i * 8;
+            const plat = u16be(bytes, rec) catch break;
+            const enc = u16be(bytes, rec + 2) catch break;
+            const off = u32be(bytes, rec + 4) catch break;
+            const sub_off = std.math.add(usize, cmap, off) catch continue;
+            const fmt = u16be(bytes, sub_off) catch continue;
+            // Prefer Windows Unicode full (3,10) format 12; then any format 12 / format 4.
+            if (plat == 3 and enc == 10 and fmt == 12) {
+                cmap12_off = sub_off;
+                break;
+            }
+            if (fmt == 12 and cmap12_off == 0) cmap12_off = sub_off;
+            if (fmt == 4 and cmap4_off == 0) cmap4_off = sub_off;
+        }
+    } else |_| {}
+    var loca_off: usize = 0;
+    var glyf_off: usize = 0;
+    var glyf_len: usize = 0;
+    var index_to_loc_format: i16 = -1;
+    if (tableEntry(bytes, tag('l', 'o', 'c', 'a'))) |le| {
+        if (tableEntry(bytes, tag('g', 'l', 'y', 'f'))) |ge| {
+            const lf = i16be(bytes, head + 50) catch -1;
+            if ((lf == 0 or lf == 1) and ge.off <= bytes.len) {
+                const ge_end = std.math.add(usize, ge.off, ge.len) catch bytes.len + 1;
+                if (ge.len == 0 or ge_end <= bytes.len) {
+                    loca_off = le.off;
+                    glyf_off = ge.off;
+                    glyf_len = ge.len;
+                    index_to_loc_format = lf;
+                }
+            }
+        } else |_| {}
+    } else |_| {}
     return .{
         .bytes = bytes,
         .upm = upm,
         .num_glyphs = num_glyphs,
         .cmap_off = cmap,
+        .cmap12_off = cmap12_off,
+        .cmap4_off = cmap4_off,
         .hmtx_off = hmtx,
         .hmetrics = hmetrics,
         .math_off = math_off,
         .const_off = const_off,
         .glyph_info_off = glyph_info_off,
         .variants_off = variants_off,
+        .loca_off = loca_off,
+        .glyf_off = glyf_off,
+        .glyf_len = glyf_len,
+        .index_to_loc_format = index_to_loc_format,
     };
 }
 
@@ -159,47 +223,38 @@ pub fn constant(f: Font, c: Const) Error!i16 {
     return try i16be(f.bytes, f.const_off + c.offset());
 }
 
-/// Codepoint → glyph id (0 = missing). Tries cmap formats 12 then 4.
+/// Codepoint → glyph id (0 = missing). Tries pre-resolved cmap formats 12 then 4.
 pub fn glyphId(f: Font, cp: u21) Error!u16 {
     const b = f.bytes;
-    const n = try u16be(b, f.cmap_off + 2);
-    var best12: usize = 0;
-    var best4: usize = 0;
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const rec = f.cmap_off + 4 + i * 8;
-        const plat = try u16be(b, rec);
-        const enc = try u16be(b, rec + 2);
-        const off = try u32be(b, rec + 4);
-        // Prefer Windows Unicode full (3,10); then any Unicode cmap.
-        if (plat == 3 and enc == 10) {
-            best12 = f.cmap_off + off;
-            break;
-        }
-        const fmt = u16be(b, f.cmap_off + off) catch continue;
-        if (fmt == 12 and best12 == 0) best12 = f.cmap_off + off;
-        if (fmt == 4 and best4 == 0) best4 = f.cmap_off + off;
-    }
-    if (best12 != 0) {
-        if (try u16be(b, best12) == 12) {
-            // Format 12: groups follow the 16-byte header (ngroups at
-            // +12). No length gate: the header length is never zero.
-            const ng = try u32be(b, best12 + 12);
-            var g: usize = 0;
-            while (g < ng) : (g += 1) {
-                const base = best12 + 16 + g * 12;
-                const first = try u32be(b, base);
-                const last = try u32be(b, base + 4);
-                if (cp >= first and cp <= last) {
-                    const gid = try u32be(b, base + 8) + (cp - first);
-                    if (gid >= f.num_glyphs) return 0;
-                    return @intCast(gid);
-                }
+    if (f.cmap12_off != 0) {
+        const best12 = f.cmap12_off;
+        // Format 12: sorted SequentialMapGroup records follow the 16-byte header.
+        const ng = try u32be(b, best12 + 12);
+        const groups_start = std.math.add(usize, best12, 16) catch return error.Truncated;
+        const groups_bytes = std.math.mul(usize, ng, 12) catch return error.Truncated;
+        const groups_end = std.math.add(usize, groups_start, groups_bytes) catch return error.Truncated;
+        if (groups_end > b.len) return error.Truncated;
+        var lo: usize = 0;
+        var hi: usize = ng;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const base = groups_start + mid * 12;
+            const first = try u32be(b, base);
+            const last = try u32be(b, base + 4);
+            if (cp < first) {
+                hi = mid;
+            } else if (cp > last) {
+                lo = mid + 1;
+            } else {
+                const start_gid = try u32be(b, base + 8);
+                const gid = std.math.add(u32, start_gid, @as(u32, cp) - first) catch return 0;
+                if (gid >= f.num_glyphs) return 0;
+                return @intCast(gid);
             }
-            return 0;
         }
+        return 0;
     }
-    if (best4 != 0) return cmap4(b, best4, cp, f.num_glyphs);
+    if (f.cmap4_off != 0) return cmap4(b, f.cmap4_off, cp, f.num_glyphs);
     return error.UnsupportedTable;
 }
 
@@ -254,47 +309,53 @@ pub fn advance(f: Font, glyph: u16) Error!i32 {
 
 /// Coverage check: format 1 (list) or 2 (ranges).
 fn inCoverage(b: []const u8, cov_off: usize, glyph: u16) Error!bool {
-    const fmt = try u16be(b, cov_off);
-    if (fmt == 1) {
-        const n = try u16be(b, cov_off + 2);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (try u16be(b, cov_off + 4 + i * 2) == glyph) return true;
-        }
-        return false;
-    }
-    if (fmt == 2) {
-        const n = try u16be(b, cov_off + 2);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const base = cov_off + 4 + i * 6;
-            if (glyph >= try u16be(b, base) and glyph <= try u16be(b, base + 2)) return true;
-        }
-        return false;
-    }
-    return error.UnsupportedTable;
+    return (try coverageIndex(b, cov_off, glyph)) != null;
 }
 
 /// Coverage index of a glyph (for parallel arrays), or null.
+/// Binary-searches both Format 1 (sorted glyph array) and Format 2 (sorted ranges).
 fn coverageIndex(b: []const u8, cov_off: usize, glyph: u16) Error!?usize {
     const fmt = try u16be(b, cov_off);
     if (fmt == 1) {
         const n = try u16be(b, cov_off + 2);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (try u16be(b, cov_off + 4 + i * 2) == glyph) return i;
+        const list_start = std.math.add(usize, cov_off, 4) catch return error.Truncated;
+        const list_end = std.math.add(usize, list_start, @as(usize, n) * 2) catch return error.Truncated;
+        if (list_end > b.len) return error.Truncated;
+        var lo: usize = 0;
+        var hi: usize = n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const g = try u16be(b, list_start + mid * 2);
+            if (glyph < g) {
+                hi = mid;
+            } else if (glyph > g) {
+                lo = mid + 1;
+            } else {
+                return mid;
+            }
         }
         return null;
     }
     if (fmt == 2) {
         const n = try u16be(b, cov_off + 2);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const base = cov_off + 4 + i * 6;
+        const list_start = std.math.add(usize, cov_off, 4) catch return error.Truncated;
+        const list_end = std.math.add(usize, list_start, @as(usize, n) * 6) catch return error.Truncated;
+        if (list_end > b.len) return error.Truncated;
+        var lo: usize = 0;
+        var hi: usize = n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const base = list_start + mid * 6;
             const first = try u16be(b, base);
             const last = try u16be(b, base + 2);
-            const idx = try u16be(b, base + 4);
-            if (glyph >= first and glyph <= last) return idx + (glyph - first);
+            if (glyph < first) {
+                hi = mid;
+            } else if (glyph > last) {
+                lo = mid + 1;
+            } else {
+                const idx = try u16be(b, base + 4);
+                return @as(usize, idx) + @as(usize, glyph - first);
+            }
         }
         return null;
     }
@@ -586,6 +647,8 @@ fn cffCtx(f: Font) Error!CffCtx {
     };
 }
 
+const max_cs_ops: u32 = 4096;
+
 /// Bounds-machine state: current point in font units, box in 16.16.
 const BoundsSt = struct {
     x: i32,
@@ -597,6 +660,7 @@ const BoundsSt = struct {
     /// Mask byte count, frozen at the first mask (fontTools parity:
     /// later stems do not resize earlier masks).
     mask_bytes: ?u32,
+    ops: u32 = 0,
     x0: i64,
     y0: i64,
     x1: i64,
@@ -667,6 +731,10 @@ fn curve(st: *BoundsSt, dx1: i32, dy1: i32, dx2: i32, dy2: i32, dx3: i32, dy3: i
     st.y +%= dy1 +% dy2 +% dy3;
 }
 
+fn midI64(a: i64, b: i64) Error!i64 {
+    return @divTrunc(std.math.add(i64, a, b) catch return error.UnsupportedTable, 2);
+}
+
 fn sub(st: *BoundsSt, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, dx: i64, dy: i64, level: u8) Error!void {
     if (level >= 24) return error.UnsupportedTable;
     const hx0 = @min(@min(ax, bx), @min(cx, dx));
@@ -675,28 +743,33 @@ fn sub(st: *BoundsSt, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, dx: 
     const hy1 = @max(@max(ay, by), @max(cy, dy));
     // Hull excess outside the endpoint box (both terms >= 0: the
     // hull always contains the endpoints).
-    const ex = (@min(ax, dx) - hx0) + (hx1 - @max(ax, dx));
-    const ey = (@min(ay, dy) - hy0) + (hy1 - @max(ay, dy));
+    const ex1 = std.math.sub(i64, @min(ax, dx), hx0) catch return error.UnsupportedTable;
+    const ex2 = std.math.sub(i64, hx1, @max(ax, dx)) catch return error.UnsupportedTable;
+    const ex = std.math.add(i64, ex1, ex2) catch return error.UnsupportedTable;
+    const ey1 = std.math.sub(i64, @min(ay, dy), hy0) catch return error.UnsupportedTable;
+    const ey2 = std.math.sub(i64, hy1, @max(ay, dy)) catch return error.UnsupportedTable;
+    const ey = std.math.add(i64, ey1, ey2) catch return error.UnsupportedTable;
+    const excess = std.math.add(i64, ex, ey) catch return error.UnsupportedTable;
     // Leaf chords under-read the truth by less than 1/256 unit, so
     // the rounded box flips only when the truth sits within 1/256
     // of a .5 tie (documented residue, verified per glyph).
-    if (ex + ey <= 256) {
+    if (excess <= 256) {
         endpt(st, ax, ay);
         endpt(st, dx, dy);
         return;
     }
-    const abx = @divTrunc(ax + bx, 2);
-    const aby = @divTrunc(ay + by, 2);
-    const bcx = @divTrunc(bx + cx, 2);
-    const bcy = @divTrunc(by + cy, 2);
-    const cdx = @divTrunc(cx + dx, 2);
-    const cdy = @divTrunc(cy + dy, 2);
-    const abcx = @divTrunc(abx + bcx, 2);
-    const abcy = @divTrunc(aby + bcy, 2);
-    const bcdx = @divTrunc(bcx + cdx, 2);
-    const bcdy = @divTrunc(bcy + cdy, 2);
-    const mx = @divTrunc(abcx + bcdx, 2);
-    const my = @divTrunc(abcy + bcdy, 2);
+    const abx = try midI64(ax, bx);
+    const aby = try midI64(ay, by);
+    const bcx = try midI64(bx, cx);
+    const bcy = try midI64(by, cy);
+    const cdx = try midI64(cx, dx);
+    const cdy = try midI64(cy, dy);
+    const abcx = try midI64(abx, bcx);
+    const abcy = try midI64(aby, bcy);
+    const bcdx = try midI64(bcx, cdx);
+    const bcdy = try midI64(bcy, cdy);
+    const mx = try midI64(abcx, bcdx);
+    const my = try midI64(abcy, bcdy);
     try sub(st, ax, ay, abx, aby, abcx, abcy, mx, my, level + 1);
     try sub(st, mx, my, bcdx, bcdy, cdx, cdy, dx, dy, level + 1);
 }
@@ -731,6 +804,8 @@ fn runCs(ctx: *const CffCtx, prog: []const u8, st: *BoundsSt, depth: u8) Error!v
     if (depth > 10) return error.UnsupportedTable;
     var pos: usize = 0;
     while (pos < prog.len) {
+        if (st.ops >= max_cs_ops) return error.UnsupportedTable;
+        st.ops += 1;
         const b = prog[pos];
         pos += 1;
         if (b == 28) {
@@ -977,13 +1052,64 @@ fn runCs(ctx: *const CffCtx, prog: []const u8, st: *BoundsSt, depth: u8) Error!v
     }
 }
 
-/// True ink box `[x_min, y_min, x_max, y_max]` in font units, y up
-/// from the baseline. Blank outlines report all zeros; glyphs whose
-/// outlines use unsupported constructs report `UnsupportedTable`
-/// (callers fall back to the degenerate box).
+/// O(1) TrueType `loca` + `glyf` header bounding box `[xMin, yMin, xMax, yMax]`
+/// scaled to 1000-em units (y up from the baseline). Empty glyphs (`off0 == off1`,
+/// e.g. space) return all zeros. Fonts without `loca`/`glyf` report `UnsupportedTable`.
+pub fn glyfBounds(f: Font, glyph: u16) Error![4]i32 {
+    if (glyph >= f.num_glyphs) return error.Truncated;
+    if (f.loca_off == 0 or f.glyf_off == 0) return error.UnsupportedTable;
+    const b = f.bytes;
+    const g: usize = glyph;
+    var off0: usize = 0;
+    var off1: usize = 0;
+    if (f.index_to_loc_format == 0) {
+        const p0 = std.math.add(usize, f.loca_off, g * 2) catch return error.Truncated;
+        const p1 = std.math.add(usize, f.loca_off, (g + 1) * 2) catch return error.Truncated;
+        off0 = @as(usize, try u16be(b, p0)) * 2;
+        off1 = @as(usize, try u16be(b, p1)) * 2;
+    } else if (f.index_to_loc_format == 1) {
+        const p0 = std.math.add(usize, f.loca_off, g * 4) catch return error.Truncated;
+        const p1 = std.math.add(usize, f.loca_off, (g + 1) * 4) catch return error.Truncated;
+        off0 = try u32be(b, p0);
+        off1 = try u32be(b, p1);
+    } else {
+        return error.UnsupportedTable;
+    }
+    if (off1 < off0) return error.UnsupportedTable;
+    if (off0 == off1) return .{ 0, 0, 0, 0 };
+    if (off1 - off0 < 10) return error.Truncated;
+    if (f.glyf_len > 0 and off1 > f.glyf_len) return error.Truncated;
+    const g_abs = std.math.add(usize, f.glyf_off, off0) catch return error.Truncated;
+    const g_end = std.math.add(usize, f.glyf_off, off1) catch return error.Truncated;
+    if (g_end > b.len) return error.Truncated;
+    const raw: [4]i16 = .{
+        try i16be(b, g_abs + 2),
+        try i16be(b, g_abs + 4),
+        try i16be(b, g_abs + 6),
+        try i16be(b, g_abs + 8),
+    };
+    var out: [4]i32 = undefined;
+    for (raw, 0..) |v, i| {
+        const s = @divTrunc(@as(i64, v) * 1000, f.upm);
+        const c = std.math.clamp(s, @as(i64, std.math.minInt(i32)), @as(i64, std.math.maxInt(i32)));
+        out[i] = @intCast(c);
+    }
+    return out;
+}
+
+/// True ink box `[x_min, y_min, x_max, y_max]` scaled to 1000-em units,
+/// y up from the baseline. Blank outlines report all zeros; tries CFF
+/// outlines first and falls back to TrueType `glyf` header bounds when
+/// the font has no `CFF ` table. Glyphs whose outlines use unsupported
+/// constructs report `UnsupportedTable`.
 pub fn glyphBounds(f: Font, glyph: u16) Error![4]i32 {
     if (glyph >= f.num_glyphs) return error.Truncated;
-    const ctx = try cffCtx(f);
+    const ctx = cffCtx(f) catch |err| {
+        if (err == error.UnsupportedTable and f.loca_off != 0 and f.glyf_off != 0) {
+            return glyfBounds(f, glyph);
+        }
+        return err;
+    };
     const prog = try cffElem(ctx.bytes, ctx.cs, glyph);
     var st = BoundsSt{
         .x = 0,
@@ -1163,7 +1289,7 @@ test "ink boxes validate across faces" {
 // path on hand-laid bytes, with no fixture files involved. The CFF
 // below is byte-mapped in the test.
 const CffFixture = struct {
-    buf: [256]u8 = .{0} ** 256,
+    buf: [512]u8 = .{0} ** 512,
     pos: usize = 0,
 
     fn w8(self: *CffFixture, v: u8) void {
@@ -1526,4 +1652,309 @@ test "kern corner routing and height selection" {
     try std.testing.expectEqual(@as(i32, 0), try kernCorrection(font, 7, 100, .top_left));
     try std.testing.expectEqual(@as(i32, 0), try kernCorrection(font, 7, 100, .bottom_left));
     try std.testing.expectEqual(@as(i32, 0), try kernCorrection(font, 3, 100, .top_right));
+}
+
+test "binary-searched cmap12 multi-group lookup and overflow" {
+    var f = KernFixture{};
+    f.w32(0x00010000);
+    f.w16(5);
+    f.w16(0);
+    f.w16(0);
+    f.w16(0);
+    const dir_at = f.pos;
+    const tags = [_]u32{ 0x68656164, 0x6D617870, 0x636D6170, 0x686D7478, 0x68686561 };
+    for (tags) |t| {
+        f.w32(t);
+        f.w32(0);
+        f.w32(0);
+        f.w32(0);
+    }
+    var starts: [5]usize = .{ 0, 0, 0, 0, 0 };
+    var lens: [5]usize = .{ 0, 0, 0, 0, 0 };
+    starts[0] = f.pos;
+    for (0..9) |_| f.w16(0);
+    f.w16(1000);
+    lens[0] = f.pos - starts[0];
+    starts[1] = f.pos;
+    f.w32(0);
+    f.w16(16);
+    lens[1] = f.pos - starts[1];
+    // cmap: (3,10) -> format 12 with 4 sorted groups.
+    starts[2] = f.pos;
+    f.w16(0);
+    f.w16(1);
+    f.w16(3);
+    f.w16(10);
+    f.w32(12);
+    f.w16(12);
+    f.w16(0);
+    f.w32(16 + 4 * 12);
+    f.w32(0);
+    f.w32(4);
+    // Group 0: 'A'..'C' -> 1..3
+    f.w32(0x0041);
+    f.w32(0x0043);
+    f.w32(1);
+    // Group 1: alpha..beta -> 4..5
+    f.w32(0x03B1);
+    f.w32(0x03B2);
+    f.w32(4);
+    // Group 2: sum -> 6
+    f.w32(0x2211);
+    f.w32(0x2211);
+    f.w32(6);
+    // Group 3: SMP with u32 overflow start_gid
+    f.w32(0x1D400);
+    f.w32(0x1D405);
+    f.w32(0xFFFFFFFE);
+    lens[2] = f.pos - starts[2];
+    starts[3] = f.pos;
+    f.w16(500);
+    f.w16(0);
+    lens[3] = f.pos - starts[3];
+    starts[4] = f.pos;
+    for (0..17) |_| f.w16(0);
+    f.w16(1);
+    lens[4] = f.pos - starts[4];
+    for (0..5) |k| {
+        const at = dir_at + k * 16 + 8;
+        f.buf[at] = @intCast(starts[k] >> 24);
+        f.buf[at + 1] = @intCast((starts[k] >> 16) & 0xFF);
+        f.buf[at + 2] = @intCast((starts[k] >> 8) & 0xFF);
+        f.buf[at + 3] = @intCast(starts[k] & 0xFF);
+        const ln = dir_at + k * 16 + 12;
+        f.buf[ln] = @intCast(lens[k] >> 24);
+        f.buf[ln + 1] = @intCast((lens[k] >> 16) & 0xFF);
+        f.buf[ln + 2] = @intCast((lens[k] >> 8) & 0xFF);
+        f.buf[ln + 3] = @intCast(lens[k] & 0xFF);
+    }
+    const font = try load(f.bytes());
+    try std.testing.expect(font.cmap12_off != 0);
+    try std.testing.expectEqual(@as(u16, 0), try glyphId(font, '@'));
+    try std.testing.expectEqual(@as(u16, 1), try glyphId(font, 'A'));
+    try std.testing.expectEqual(@as(u16, 2), try glyphId(font, 'B'));
+    try std.testing.expectEqual(@as(u16, 3), try glyphId(font, 'C'));
+    try std.testing.expectEqual(@as(u16, 0), try glyphId(font, 'D'));
+    try std.testing.expectEqual(@as(u16, 4), try glyphId(font, 0x03B1));
+    try std.testing.expectEqual(@as(u16, 5), try glyphId(font, 0x03B2));
+    try std.testing.expectEqual(@as(u16, 6), try glyphId(font, 0x2211));
+    try std.testing.expectEqual(@as(u16, 0), try glyphId(font, 0x1D403));
+    try std.testing.expectEqual(@as(u16, 0), try glyphId(font, 0x10FFFF));
+}
+
+test "binary-searched coverage format 1 and format 2" {
+    // Format 1: { 2, 5, 9, 14, 20 }
+    const cov1 = [_]u8{
+        0, 1, 0, 5,
+        0, 2, 0, 5, 0, 9, 0, 14, 0, 20,
+    };
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov1, 0, 0));
+    try std.testing.expectEqual(@as(?usize, 0), try coverageIndex(&cov1, 0, 2));
+    try std.testing.expectEqual(@as(?usize, 1), try coverageIndex(&cov1, 0, 5));
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov1, 0, 6));
+    try std.testing.expectEqual(@as(?usize, 2), try coverageIndex(&cov1, 0, 9));
+    try std.testing.expectEqual(@as(?usize, 3), try coverageIndex(&cov1, 0, 14));
+    try std.testing.expectEqual(@as(?usize, 4), try coverageIndex(&cov1, 0, 20));
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov1, 0, 21));
+
+    // Format 2: [2..4 -> idx 0], [10..12 -> idx 3], [20..20 -> idx 6]
+    const cov2 = [_]u8{
+        0, 2, 0, 3,
+        0, 2,  0, 4,  0, 0,
+        0, 10, 0, 12, 0, 3,
+        0, 20, 0, 20, 0, 6,
+    };
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov2, 0, 1));
+    try std.testing.expectEqual(@as(?usize, 0), try coverageIndex(&cov2, 0, 2));
+    try std.testing.expectEqual(@as(?usize, 1), try coverageIndex(&cov2, 0, 3));
+    try std.testing.expectEqual(@as(?usize, 2), try coverageIndex(&cov2, 0, 4));
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov2, 0, 5));
+    try std.testing.expectEqual(@as(?usize, 3), try coverageIndex(&cov2, 0, 10));
+    try std.testing.expectEqual(@as(?usize, 4), try coverageIndex(&cov2, 0, 11));
+    try std.testing.expectEqual(@as(?usize, 5), try coverageIndex(&cov2, 0, 12));
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov2, 0, 13));
+    try std.testing.expectEqual(@as(?usize, 6), try coverageIndex(&cov2, 0, 20));
+    try std.testing.expectEqual(@as(?usize, null), try coverageIndex(&cov2, 0, 21));
+}
+
+test "glyf bbox short and long loca, empty glyph, non-1000 UPM" {
+    for ([_]i16{ 0, 1 }) |loc_fmt| {
+        var f = KernFixture{};
+        f.w32(0x00010000);
+        f.w16(7);
+        f.w16(0);
+        f.w16(0);
+        f.w16(0);
+        const dir_at = f.pos;
+        const tags = [_]u32{
+            0x68656164, // head
+            0x6D617870, // maxp
+            0x636D6170, // cmap
+            0x686D7478, // hmtx
+            0x68686561, // hhea
+            0x6C6F6361, // loca
+            0x676C7966, // glyf
+        };
+        for (tags) |t| {
+            f.w32(t);
+            f.w32(0);
+            f.w32(0);
+            f.w32(0);
+        }
+        var starts: [7]usize = .{ 0, 0, 0, 0, 0, 0, 0 };
+        var lens: [7]usize = .{ 0, 0, 0, 0, 0, 0, 0 };
+        // head (54 bytes): upm=2048 at +18, indexToLocFormat at +50.
+        starts[0] = f.pos;
+        for (0..9) |_| f.w16(0);
+        f.w16(2048);
+        for (0..15) |_| f.w16(0);
+        f.w16(@bitCast(loc_fmt));
+        f.w16(0);
+        lens[0] = f.pos - starts[0];
+        // maxp: 3 glyphs.
+        starts[1] = f.pos;
+        f.w32(0);
+        f.w16(3);
+        lens[1] = f.pos - starts[1];
+        // cmap: empty.
+        starts[2] = f.pos;
+        f.w16(0);
+        f.w16(0);
+        lens[2] = f.pos - starts[2];
+        // hmtx: 1 metric.
+        starts[3] = f.pos;
+        f.w16(1024);
+        f.w16(0);
+        lens[3] = f.pos - starts[3];
+        // hhea: 1 hmetric at +34.
+        starts[4] = f.pos;
+        for (0..17) |_| f.w16(0);
+        f.w16(1);
+        lens[4] = f.pos - starts[4];
+        // loca: gid 0 empty [0, 0], gid 1 [0, 12], gid 2 [12, 24].
+        starts[5] = f.pos;
+        if (loc_fmt == 0) {
+            f.w16(0);
+            f.w16(0);
+            f.w16(6); // 6 * 2 = 12
+            f.w16(12); // 12 * 2 = 24
+        } else {
+            f.w32(0);
+            f.w32(0);
+            f.w32(12);
+            f.w32(24);
+        }
+        lens[5] = f.pos - starts[5];
+        // glyf: two 12-byte glyph headers.
+        starts[6] = f.pos;
+        // gid 1: [-204, -512, 1024, 1536] -> scaled at 2048: [-99, -250, 500, 750]
+        f.w16(1);
+        f.w16(@bitCast(@as(i16, -204)));
+        f.w16(@bitCast(@as(i16, -512)));
+        f.w16(@bitCast(@as(i16, 1024)));
+        f.w16(@bitCast(@as(i16, 1536)));
+        f.w16(0);
+        // gid 2: [100, 0, 900, 1024] -> scaled at 2048: [48, 0, 439, 500]
+        f.w16(1);
+        f.w16(@bitCast(@as(i16, 100)));
+        f.w16(@bitCast(@as(i16, 0)));
+        f.w16(@bitCast(@as(i16, 900)));
+        f.w16(@bitCast(@as(i16, 1024)));
+        f.w16(0);
+        lens[6] = f.pos - starts[6];
+        for (0..7) |k| {
+            const at = dir_at + k * 16 + 8;
+            f.buf[at] = @intCast(starts[k] >> 24);
+            f.buf[at + 1] = @intCast((starts[k] >> 16) & 0xFF);
+            f.buf[at + 2] = @intCast((starts[k] >> 8) & 0xFF);
+            f.buf[at + 3] = @intCast(starts[k] & 0xFF);
+            const ln = dir_at + k * 16 + 12;
+            f.buf[ln] = @intCast(lens[k] >> 24);
+            f.buf[ln + 1] = @intCast((lens[k] >> 16) & 0xFF);
+            f.buf[ln + 2] = @intCast((lens[k] >> 8) & 0xFF);
+            f.buf[ln + 3] = @intCast(lens[k] & 0xFF);
+        }
+        const font = try load(f.bytes());
+        try std.testing.expectEqual([4]i32{ 0, 0, 0, 0 }, try glyfBounds(font, 0));
+        try std.testing.expectEqual([4]i32{ -99, -250, 500, 750 }, try glyfBounds(font, 1));
+        try std.testing.expectEqual([4]i32{ 48, 0, 439, 500 }, try glyfBounds(font, 2));
+        // glyphBounds falls back to glyfBounds when CFF is absent.
+        try std.testing.expectEqual([4]i32{ -99, -250, 500, 750 }, try glyphBounds(font, 1));
+    }
+}
+
+test "otmath CFF subr-bomb hits op budget without hanging" {
+    var fx = CffFixture{};
+    fx.w32(0x00010000);
+    fx.w16(6);
+    fx.w16(0);
+    fx.w16(0);
+    fx.w16(0);
+    for (0..6) |_| {
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+        fx.w32(0);
+    }
+    fx.table(0x68656164, 0);
+    for (0..9) |_| fx.w16(0);
+    fx.w16(1000);
+    fx.table(0x6D617870, 1);
+    fx.w32(0);
+    fx.w16(1);
+    fx.table(0x636D6170, 2);
+    fx.w16(0);
+    fx.w16(0);
+    fx.table(0x686D7478, 3);
+    fx.w16(500);
+    fx.w16(0);
+    fx.table(0x68686561, 4);
+    for (0..17) |_| fx.w16(0);
+    fx.w16(1);
+    fx.table(0x43464620, 5);
+    // CFF with 8 GlobalSubrs: each gsubr i (0..6) calls gsubr (i+1) 4 times (4^7 = 16384 calls > 4096).
+    const cff_start = fx.pos;
+    // Header (4)
+    fx.w8(1);
+    fx.w8(0);
+    fx.w8(4);
+    fx.w8(1);
+    // Name INDEX (6)
+    for ([_]u8{ 0, 1, 1, 1, 2, 'X' }) |b| fx.w8(b);
+    // Top DICT INDEX (7): placeholder for CharStrings offset (2-byte shortint 28 + u16)
+    for ([_]u8{ 0, 1, 1, 1, 5, 28 }) |b| fx.w8(b);
+    const cs_off_patch = fx.pos;
+    fx.w16(0);
+    fx.w8(17); // CharStrings op
+    // String INDEX (empty)
+    fx.w16(0);
+    // GlobalSubrs INDEX: 8 subrs, bias=107 -> subr k is pushed as (k - 107), encoded as byte (k - 107 + 139) = k + 32.
+    fx.w16(8);
+    fx.w8(1); // offSize=1
+    var off: u8 = 1;
+    for (0..7) |_| {
+        fx.w8(off);
+        off += 9; // 4 * (push + callgsubr) + return = 9 bytes
+    }
+    fx.w8(off);
+    off += 1; // leaf subr: return (1 byte)
+    fx.w8(off);
+    for (0..7) |k| {
+        const next_enc: u8 = @intCast((k + 1) + 32);
+        for (0..4) |_| {
+            fx.w8(next_enc);
+            fx.w8(29); // callgsubr
+        }
+        fx.w8(11); // return
+    }
+    fx.w8(11); // gsubr 7: return
+    // Patch CharStrings offset relative to cff_start.
+    const cs_rel = fx.pos - cff_start;
+    fx.buf[cs_off_patch] = @intCast(cs_rel >> 8);
+    fx.buf[cs_off_patch + 1] = @intCast(cs_rel & 0xFF);
+    // CharStrings INDEX: 1 glyph calling gsubr 0 then endchar.
+    for ([_]u8{ 0, 1, 1, 1, 4, 32, 29, 14 }) |b| fx.w8(b);
+
+    const font = try load(fx.bytes());
+    try std.testing.expectError(error.UnsupportedTable, glyphBounds(font, 0));
 }

@@ -127,7 +127,7 @@ unclosed `$$` leaves the rest literal like any unclosed opener.
   verdict (`throwOnError:true`) on its payload, asserted at
   generation time — generation fails if KaTeX disagrees.
 
-`src/delimvectors.zig` (test-only, wired into `zig build test`)
+`packages/zatex/src/delimvectors.zig` (test-only, wired into `zig build test`)
 replays every vector: offsets must reconstruct the text, islands
 must be ordered and non-overlapping, and the ZaTeX engine verdict
 on each payload (`layoutFull` with a stub provider) must equal the

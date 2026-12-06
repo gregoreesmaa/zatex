@@ -49,7 +49,7 @@ principles (adapted from `read`: same discipline, new domain).
   as embedded subsets in out-of-repo tools — never in the core. Hosts
   fall back to system math fonts (e.g. STIX Two Math on macOS) when the
   fixture is absent; order is vendored-first, system-second
-  (see `src/refhost.zig`, issue #8).
+  (see `packages/zatex/src/refhost.zig`, issue #8).
 * Error style: KaTeX `ParseError` parity (message + position), surfaced as
   Zig errors with byte offsets.
 
@@ -57,7 +57,7 @@ principles (adapted from `read`: same discipline, new domain).
 
 Before pushing any code:
 
-1. `zig build test` — 100% pass, including differential tests against
+1. `cd packages/zatex && zig build test` — 100% pass, including differential tests against
    pinned KaTeX output where the harness exists.
 2. Size check via `./tools/size_gate.sh` — the shipped static artifact
    must not grow past the committed baseline.

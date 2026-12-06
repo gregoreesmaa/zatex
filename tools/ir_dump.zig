@@ -1,14 +1,15 @@
 //! IR dump helper for the pure-TeX geometry oracle (issue #178):
 //! `tools/tex-geometry/corpus.json` -> one JSON object per formula on
-//! stdout (`{"tex","display","glyphs","rules","width",...}`), so
+//! stderr (`{"tex","display","glyphs","rules","width",...}`), so
 //! `diff_geometry.py` can compare ZaTeX box *construction* against the
 //! TeX DVI dump. Informational triage only, never a gate (AGENTS.md
 //! §4): pinned KaTeX remains truth; counts compare, metrics never do
 //! (the stub advances below are not a font).
 //!
 //! Usage: `zig build irdump && ./zig-out/bin/irdump [--display] "<tex>"`
-//! (JSON goes to stdout; failures go to stderr with a nonzero exit so
-//! the driver reports the row as missing instead of comparing zeros.)
+//! (Both JSON and failure diagnostics go to stderr via `std.debug.print`;
+//! failures exit nonzero so the driver reports the row as missing
+//! instead of comparing zeros.)
 const std = @import("std");
 const zatex = @import("zatex");
 

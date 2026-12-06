@@ -16,13 +16,32 @@ const NONE = parse.NONE;
 
 /// Serialize one formula to MathML Core into caller-owned `out`.
 pub fn render(source: []const u8, options: contract.LayoutOptions, out: []u8) Error![]const u8 {
+    return renderEx(source, options, out, null, null);
+}
+
+/// Extended MathML Core serialization: reports required byte capacity
+/// via `need_out` (both on success and on `error.NoSpace` sizing probes)
+/// and parse error byte offset via `err_offset_out`.
+pub fn renderEx(
+    source: []const u8,
+    options: contract.LayoutOptions,
+    out: []u8,
+    need_out: ?*usize,
+    err_offset_out: ?*usize,
+) Error![]const u8 {
+    if (need_out) |p| p.* = 0;
+    if (err_offset_out) |p| p.* = 0;
     if (source.len > contract.max_input_len) return error.TooLong;
     var pc = parse.ParseCtx.init(source);
-    const root = parse.parseWith(&pc, options) catch |e| return e;
+    const root = parse.parseWith(&pc, options) catch |e| {
+        if (err_offset_out) |p| p.* = pc.err_pos;
+        return e;
+    };
     var w = Writer{
         .pc = &pc,
         .buf = out,
         .style = if (options.display_mode) .D else .T,
+        .count_overflow = need_out != null,
     };
     w.str("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"");
     if (options.display_mode) w.str(" display=\"block\"");
@@ -50,9 +69,14 @@ pub fn render(source: []const u8, options: contract.LayoutOptions, out: []u8) Er
     w.str("<annotation encoding=\"application/x-tex\">");
     w.anno(source);
     w.str("</annotation></semantics></math>");
-    if (w.overflow) return error.NoSpace;
+    if (w.overflow) {
+        if (need_out) |p| p.* = w.pos;
+        return error.NoSpace;
+    }
     const n = mergeNot(out[0..w.pos]);
-    return out[0..mergeRuns(out[0..n])];
+    const final_len = mergeRuns(out[0..n]);
+    if (need_out) |p| p.* = final_len;
+    return out[0..final_len];
 }
 
 /// Fold adjacent runs inside a row: `<mn>A</mn><mn>B</mn>` → `<mn>AB</mn>`,
@@ -212,19 +236,19 @@ fn tryRun(buf: []u8, n: *usize, r: *usize, nm: []const u8) bool {
     // Kern-origin `mtext` runs never fold (see `hasGlue`). Only
     // `mtext` folds consult it; `mn` folds are unaffected.
     const check_glue = std.mem.eql(u8, nm, "mtext");
+    if (check_glue and hasGlue(buf[first.text .. first.text + first.text_len])) return false;
     var cur = first;
     var count: usize = 1;
-    var glue = check_glue and hasGlue(buf[first.text .. first.text + first.text_len]);
     while (true) {
         const nx = cur.next;
         if (nx >= buf.len or !matchOpen(buf, nx, nm)) break;
         const f = textSpan(buf, nx, nm);
         if (f.close == 0 or !std.mem.eql(u8, f.attrs, first.attrs)) break;
-        if (check_glue and hasGlue(buf[f.text .. f.text + f.text_len])) glue = true;
+        if (check_glue and hasGlue(buf[f.text .. f.text + f.text_len])) break;
         cur = f;
         count += 1;
     }
-    if (count < 2 or glue) return false;
+    if (count < 2) return false;
     var w = n.*;
     std.mem.copyForwards(u8, buf[w .. w + first.open_len], buf[first.open .. first.open + first.open_len]);
     w += first.open_len;
@@ -295,7 +319,7 @@ fn textSpan(buf: []const u8, at: usize, nm: []const u8) TextSpan {
     };
     const gt = std.mem.indexOfScalarPos(u8, buf, at, '>') orelse return s;
     s.open_len = gt + 1 - at;
-    s.attrs = buf[at + 3 .. gt];
+    s.attrs = buf[at + 1 + nm.len .. gt];
     s.text = gt + 1;
     var cb: [8]u8 = undefined;
     const close_tag = closeTag(nm, &cb);
@@ -414,15 +438,20 @@ const Writer = struct {
     buf: []u8,
     pos: usize = 0,
     overflow: bool = false,
+    count_overflow: bool = false,
     /// Ambient TeX style, threaded exactly like the layout core
     /// (scripts shrink, fractions split, environments reset). Drives
     /// limit placement; unit tests default to text style.
     style: parse.Style = .T,
 
     fn str(self: *Writer, s: []const u8) void {
-        if (self.overflow) return;
+        if (self.overflow) {
+            if (self.count_overflow) self.pos += s.len;
+            return;
+        }
         if (self.pos + s.len > self.buf.len) {
             self.overflow = true;
+            if (self.count_overflow) self.pos += s.len;
             return;
         }
         @memcpy(self.buf[self.pos .. self.pos + s.len], s);
@@ -430,9 +459,13 @@ const Writer = struct {
     }
 
     fn byte(self: *Writer, c: u8) void {
-        if (self.overflow) return;
+        if (self.overflow) {
+            if (self.count_overflow) self.pos += 1;
+            return;
+        }
         if (self.pos + 1 > self.buf.len) {
             self.overflow = true;
+            if (self.count_overflow) self.pos += 1;
             return;
         }
         self.buf[self.pos] = c;
@@ -823,7 +856,7 @@ const Writer = struct {
     /// exactly — only the envelope, `.group`, `.font`, and `.href`
     /// arms below pass anything else.
     fn nodeSole(self: *Writer, id: Idx, face: Face, sole: bool) Error!void {
-        if (self.overflow) return error.NoSpace;
+        if (self.overflow and !self.count_overflow) return error.NoSpace;
         const n = parse.nodeAt(self.pc, id);
         switch (n) {
             .atom => |a| self.atom(a.class, self.effFam(face, a.font), a.cp, a.textord, face.fam == null),
@@ -1581,7 +1614,7 @@ const Writer = struct {
                 self.str("\"></mglyph>");
             },
         }
-        if (self.overflow) return error.NoSpace;
+        if (self.overflow and !self.count_overflow) return error.NoSpace;
     }
 
     fn effFam(self: *Writer, face: Face, f: parse.FontFam) parse.FontFam {
@@ -2009,31 +2042,6 @@ fn variantFor(fam: parse.FontFam) []const u8 {
 
 fn isDigit(c: u21) bool {
     return c >= '0' and c <= '9';
-}
-
-fn isLetterLike(c: u21) bool {
-    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) return true;
-    if (c >= 0x391 and c <= 0x3A9) return true; // Greek uppercase
-    if (c >= 0x3B1 and c <= 0x3C9) return true; // Greek lowercase
-    if (c == 0x3D5 or c == 0x3D1 or c == 0x3D6 or c == 0x3F1 or c == 0x3F5 or c == 0x3DC) return true;
-    if (c == 0x131 or c == 0x237 or c == 0x2113 or c == 0x2118) return true;
-    return false;
-}
-
-/// `Ord` codepoints KaTeX types as `textord` and therefore serializes
-/// as `mi` (not `mo`): quantifiers, daggers, bars, suits, and friends.
-/// Pinned against KaTeX 0.18.7 `symbols.js`; symbol sweep rows guard it.
-fn isIdentSymbol(c: u21) bool {
-    return switch (c) {
-        0x00A3, 0x00A5, 0x00A7, 0x00AC, 0x00AE, 0x00B6, 0x00F0, 0x03DD,
-        0x2020, 0x2021, 0x2035, 0x210F, 0x2111, 0x211C, 0x2127, 0x2132,
-        0x2135, 0x2136, 0x2137, 0x2138, 0x2141, 0x2200, 0x2202, 0x2203,
-        0x2204, 0x2205, 0x2207, 0x221A, 0x221E, 0x2220, 0x2221, 0x2222,
-        0x2223, 0x2225, 0x22A4, 0x22A5, 0x24C8, 0x2660, 0x2661, 0x2662,
-        0x2663, 0x266D, 0x266E, 0x266F, 0x2713, 0x2720, 0x0338,
-        => true,
-        else => false,
-    };
 }
 
 fn encode(c: u21, out: *[4]u8) usize {

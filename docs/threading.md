@@ -21,11 +21,16 @@ shared mutable state.**
   `Diag`. Two calls sharing one buffer is a host race, not an
   engine bug: outputs borrow the caller's memory.
 - `LayoutOptions` and the `macros` preset slice are read-only
-  during the call. Reusing the same options/preset value across
-  threads is safe; mutating it mid-call is not.
+  during the call **only when `strict_log == null`**. Reusing the
+  same `LayoutOptions` value across threads is safe when
+  `strict_log == null`; when `strict_log != null`, the engine
+  appends warnings into the caller-owned `StrictLog`, so `StrictLog`
+  (and any `LayoutOptions` pointing to it) must be per-call or
+  per-thread — never shared across concurrent calls. Mutating
+  options or presets mid-call is never safe.
 - Calling layout from inside a metrics callback is safe under the
-  same rule (separate buffers) — the engine keeps no call-global
-  state to recurse into.
+  same rule (separate buffers and separate `StrictLog`, if any) —
+  the engine keeps no call-global state to recurse into.
 
 Basis (verified against the sources, not assumed): a search of
 `layout.zig`, `parse.zig`, `zatex.zig`, and `cabi.zig` finds no
@@ -35,6 +40,32 @@ locals; the C bridge's `runs_tmp` / `rules_tmp` overlays are stack
 locals too. `err_msg` points at static string literals (immutable).
 Zero heap allocations on the layout path means there is no
 allocator to serialize on either.
+
+## Per-call stack requirement
+
+Because `ParseCtx`, `LayCtx` (with its fixed box/kid pools), and
+the C ABI overlays live on the call stack, each layout call uses
+roughly **154 KiB** of stack space as a base (before recursion or
+provider callbacks). Hosts spawning worker threads should provision
+at least a **256 KiB** stack per thread (critical on platforms
+whose secondary-thread default stack is smaller, such as musl or
+custom pthread attributes).
+
+## Companion surfaces: `FileProvider` and `zatex-mathml`
+
+- **`FileProvider`** (`packages/zatex/src/fileprovider.zig`):
+  immutable after `FileProvider.init(bytes)`. All hook callbacks
+  read the borrowed font bytes through `*const FileProvider` and run
+  CFF outline walks into a stack-local 512-segment scratch buffer,
+  with no shared mutable state. Sharing one `FileProvider` (and its
+  `provider()`) across concurrent layout threads is safe as long as
+  the backing font bytes outlive it and remain unmodified.
+- **`zatex-mathml`** (`zatex_mathml.render` and
+  `zatex_mathml_utf8` in `packages/zatex-mathml`): reentrant,
+  zero-allocation, takes no `MetricsProvider`, and holds no
+  file-scope mutable state. Concurrent calls across threads are safe
+  provided every call owns its output buffer `out` (and, for
+  `render`, its own `StrictLog` when `options.strict_log != null`).
 
 ## What the callbacks must tolerate
 

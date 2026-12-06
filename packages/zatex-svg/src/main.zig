@@ -13,8 +13,9 @@ const std = @import("std");
 const zatex = @import("zatex");
 const fontstack = @import("fontstack");
 const cff = @import("cff");
-const outlines_mod = @import("outlines.zig");
-const svg = @import("svg.zig");
+const zatex_svg = @import("zatex_svg");
+const outlines_mod = zatex_svg.outlines;
+const svg = zatex_svg.svg;
 
 const usage =
     \\usage: zatex-svg [--display] [--font PATH] "<tex>" out.svg

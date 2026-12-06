@@ -69,20 +69,17 @@ fn setCode(code: ?*c_int, c: Code) void {
     if (code) |p| p.* = @intFromEnum(c);
 }
 
-fn openOwned(bytes: []const u8, code: ?*c_int) ?*Handle {
+fn openTakingOwnership(owned_bytes: []u8, code: ?*c_int) ?*Handle {
     const h = alloc.create(Handle) catch {
+        alloc.free(owned_bytes);
         setCode(code, .no_memory);
         return null;
     };
-    errdefer alloc.destroy(h);
-    const copy = alloc.dupe(u8, bytes) catch {
-        setCode(code, .no_memory);
-        return null;
-    };
-    errdefer alloc.free(copy);
     h.* = .{
-        .bytes = copy,
-        .fp = fileprovider.FileProvider.init(copy) catch |e| {
+        .bytes = owned_bytes,
+        .fp = fileprovider.FileProvider.init(owned_bytes) catch |e| {
+            alloc.free(owned_bytes);
+            alloc.destroy(h);
             setCode(code, if (e == error.OutOfMemory) .no_memory else .not_a_font);
             return null;
         },
@@ -102,7 +99,11 @@ export fn zatex_fp_load_bytes(bytes: ?[*]const u8, len: usize, code: ?*c_int) ca
         setCode(code, .bad_arg);
         return null;
     };
-    return openOwned(src[0..len], code);
+    const copy = alloc.dupe(u8, src[0..len]) catch {
+        setCode(code, .no_memory);
+        return null;
+    };
+    return openTakingOwnership(copy, code);
 }
 
 export fn zatex_fp_load_path(path: ?[*:0]const u8, code: ?*c_int) callconv(.c) ?*Handle {
@@ -121,13 +122,13 @@ export fn zatex_fp_load_path(path: ?[*:0]const u8, code: ?*c_int) callconv(.c) ?
         setCode(code, .io);
         return null;
     };
-    defer alloc.free(bytes);
     if (bytes.len > max_bytes) {
+        alloc.free(bytes);
         setCode(code, .too_big);
         return null;
     }
-    // `openOwned` copies again so the read buffer frees on return.
-    return openOwned(bytes, code);
+    // Hand ownership directly to Handle — avoids a second full-file copy.
+    return openTakingOwnership(bytes, code);
 }
 
 fn handleOf(ctx: ?*const anyopaque) *const Handle {
@@ -231,6 +232,69 @@ test "c struct mirrors zatex.h exactly" {
     try std.testing.expectEqual(ch.ZATEX_FP_NOT_A_FONT, @intFromEnum(Code.not_a_font));
     try std.testing.expectEqual(ch.ZATEX_FP_IO, @intFromEnum(Code.io));
     try std.testing.expectEqual(ch.ZATEX_FP_TOO_BIG, @intFromEnum(Code.too_big));
+
+    // Full zatex.h struct sizes, field offsets, and constants (issue 11).
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(ch.zatex_extents_t));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ch.zatex_inkbox_t));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(ch.zatex_run_v1_t));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ch.zatex_run_t));
+    try std.testing.expectEqual(@as(usize, ch.ZATEX_RUN_SIZE_V1), @sizeOf(ch.zatex_run_v1_t));
+    try std.testing.expectEqual(@as(usize, ch.ZATEX_RUN_SIZE_CUR), @sizeOf(ch.zatex_run_t));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ch.zatex_run_t, "font_id"));
+    try std.testing.expectEqual(@as(usize, 2), @offsetOf(ch.zatex_run_t, "size_units"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(ch.zatex_run_t, "x"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ch.zatex_run_t, "baseline_y"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(ch.zatex_run_t, "glyph_start"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ch.zatex_run_t, "glyph_count"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(ch.zatex_run_t, "x_scale"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ch.zatex_run_t, "color"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(ch.zatex_run_t, "x_shear"));
+    try std.testing.expectEqual(@as(usize, 30), @offsetOf(ch.zatex_run_t, "mirrored"));
+
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ch.zatex_rule_t));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(ch.zatex_rule_v2_t));
+    try std.testing.expectEqual(@as(usize, ch.ZATEX_RULE_SIZE_V1), @sizeOf(ch.zatex_rule_t));
+    try std.testing.expectEqual(@as(usize, ch.ZATEX_RULE_SIZE_V2), @sizeOf(ch.zatex_rule_v2_t));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ch.zatex_rule_v2_t, "color"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(ch.zatex_rule_v2_t, "thick"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ch.zatex_rule_v2_t, "diag"));
+
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ch.zatex_layout_t, "width"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(ch.zatex_layout_t, "height_above"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ch.zatex_layout_t, "depth_below"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(ch.zatex_layout_t, "nruns"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ch.zatex_layout_t, "nrules"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(ch.zatex_layout_t, "status"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ch.zatex_layout_t, "err_offset"));
+    try std.testing.expect(@offsetOf(ch.zatex_layout_t, "err_code") > @offsetOf(ch.zatex_layout_t, "err_msg_len"));
+
+    // Status, cap, ceiling, and enum constants.
+    try std.testing.expectEqual(@as(i32, 0), ch.ZATEX_STATUS_OK);
+    try std.testing.expectEqual(@as(i32, 1), ch.ZATEX_STATUS_UNSUPPORTED);
+    try std.testing.expectEqual(@as(i32, 2), ch.ZATEX_STATUS_INVALID);
+    try std.testing.expectEqual(@as(i32, 3), ch.ZATEX_STATUS_TOO_DEEP);
+    try std.testing.expectEqual(@as(i32, 4), ch.ZATEX_STATUS_TOO_LONG);
+    try std.testing.expectEqual(@as(i32, 5), ch.ZATEX_STATUS_EXPANSION_LIMIT);
+    try std.testing.expectEqual(@as(i32, 6), ch.ZATEX_STATUS_NO_SPACE);
+    try std.testing.expectEqual(@as(i32, 7), ch.ZATEX_STATUS_LIMIT);
+    try std.testing.expectEqual(@as(usize, 256), ch.ZATEX_MAX_RUNS);
+    try std.testing.expectEqual(@as(usize, 64), ch.ZATEX_MAX_RULES);
+    try std.testing.expectEqual(@as(usize, 2048), ch.ZATEX_MAX_GLYPHS);
+    try std.testing.expectEqual(zatex.max_input_len, @as(usize, ch.ZATEX_MAX_INPUT));
+    try std.testing.expectEqual(@as(u32, 0), ch.ZATEX_RULE_KIND_FRACTION_BAR);
+    try std.testing.expectEqual(@as(u32, 1), ch.ZATEX_RULE_KIND_RADICAL);
+    try std.testing.expectEqual(@as(u32, 2), ch.ZATEX_RULE_KIND_OVERLINE);
+    try std.testing.expectEqual(@as(u32, 3), ch.ZATEX_RULE_KIND_UNDERLINE);
+    try std.testing.expectEqual(@as(u32, 0), ch.ZATEX_KERN_CORNER_TOP_RIGHT);
+    try std.testing.expectEqual(@as(u32, 1), ch.ZATEX_KERN_CORNER_TOP_LEFT);
+    try std.testing.expectEqual(@as(u32, 2), ch.ZATEX_KERN_CORNER_BOTTOM_RIGHT);
+    try std.testing.expectEqual(@as(u32, 3), ch.ZATEX_KERN_CORNER_BOTTOM_LEFT);
+    try std.testing.expectEqual(@as(u32, 0), ch.ZATEX_RULE_DIAG_NONE);
+    try std.testing.expectEqual(@as(u32, 1), ch.ZATEX_RULE_DIAG_UP);
+    try std.testing.expectEqual(@as(u32, 2), ch.ZATEX_RULE_DIAG_DOWN);
+    try std.testing.expectEqual(@as(u32, 1 << 4), ch.ZATEX_CAP_RUN_X_SHEAR);
+    try std.testing.expectEqual(@as(u32, 1 << 5), ch.ZATEX_CAP_RUN_MIRRORED);
+    try std.testing.expectEqual(@as(u32, 1 << 6), ch.ZATEX_CAP_LAYOUT_V2);
 }
 
 const lm_path = "fixtures/fonts/latinmodern-math.otf";

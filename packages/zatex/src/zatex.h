@@ -22,6 +22,48 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef ZATEX_API
+#  if defined(_WIN32) && defined(ZATEX_SHARED)
+#    define ZATEX_API __declspec(dllimport)
+#  else
+#    define ZATEX_API
+#  endif
+#endif
+
+// Engine ceilings (clamped on input caps, never rejected for oversized
+// caller scratch buffers).
+#define ZATEX_MAX_RUNS 256
+#define ZATEX_MAX_RULES 64
+#define ZATEX_MAX_GLYPHS 2048
+#define ZATEX_MAX_INPUT 65536
+
+// Coarse layout status codes (match cabi.zig STATUS_* one-for-one).
+#define ZATEX_STATUS_OK 0
+#define ZATEX_STATUS_UNSUPPORTED 1
+#define ZATEX_STATUS_INVALID 2
+#define ZATEX_STATUS_TOO_DEEP 3
+#define ZATEX_STATUS_TOO_LONG 4
+#define ZATEX_STATUS_EXPANSION_LIMIT 5
+#define ZATEX_STATUS_NO_SPACE 6
+#define ZATEX_STATUS_LIMIT 7
+
+// Rule kinds passed to zatex_metrics_t.rule_thickness (match contract.zig RuleKind).
+#define ZATEX_RULE_KIND_FRACTION_BAR 0
+#define ZATEX_RULE_KIND_RADICAL 1
+#define ZATEX_RULE_KIND_OVERLINE 2
+#define ZATEX_RULE_KIND_UNDERLINE 3
+
+// MathKern corners passed to zatex_metrics_t.kern_correction (match contract.zig KernCorner).
+#define ZATEX_KERN_CORNER_TOP_RIGHT 0
+#define ZATEX_KERN_CORNER_TOP_LEFT 1
+#define ZATEX_KERN_CORNER_BOTTOM_RIGHT 2
+#define ZATEX_KERN_CORNER_BOTTOM_LEFT 3
+
+// Diagonal strike directions in zatex_rule_v2_t.diag (match ir.Diag).
+#define ZATEX_RULE_DIAG_NONE 0
+#define ZATEX_RULE_DIAG_UP 1
+#define ZATEX_RULE_DIAG_DOWN 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -144,9 +186,15 @@ typedef struct zatex_run {
     // the host's run stride reaches past it (bytes 24..28, see
     // zatex_layout_utf8_ex); 24-stride hosts stay bit-identical.
     // (Layout: offset 24 — the 2-byte pad at 22..24 keeps this u32
-    // 4-aligned — sizeof 28.) Must match cabi.zig `CRun`
-    // field-for-field.
+    // 4-aligned.) Must match cabi.zig `CRun` field-for-field.
     uint32_t color;
+    // Faux-italic horizontal slant in per-mille (0 = upright, offset 28..30).
+    // Written only when runs_stride >= 30 (ZATEX_CAP_RUN_X_SHEAR).
+    int16_t x_shear;
+    // Horizontally mirrored ink (0 = normal, 1 = mirrored, offset 30..31).
+    // Written only when runs_stride >= 31 (ZATEX_CAP_RUN_MIRRORED).
+    uint8_t mirrored;
+    uint8_t _pad0;
 } zatex_run_t;
 
 typedef struct zatex_rule {
@@ -154,17 +202,24 @@ typedef struct zatex_rule {
     uint32_t w, h;
 } zatex_rule_t;
 
-// Run element sizes (issue #271): the only two sizes a published
-// header ever produced. Pass one of them — normally
-// `sizeof(zatex_run_t)` — as the `_ex` stride; the engine delivers
-// the frozen prefix plus exactly the complete tail fields the stride
-// reaches (one field table behind every entry, never per-field
-// branches). The stride parameter IS the size negotiation for run
-// arrays: a first-field size cannot stride an array, so the run
-// struct carries no size field of its own — single structs
-// (`zatex_layout_t`, `zatex_metrics_t`) grow append-only instead.
+// Extended rule struct for zatex_layout_utf8_v2: frozen 16-byte prefix
+// plus per-rule paint (color), diagonal strike thickness (thick), and
+// diagonal direction (diag: ZATEX_RULE_DIAG_*). Must match cabi.zig
+// `CRuleV2` field-for-field.
+typedef struct zatex_rule_v2 {
+    int32_t x, y;
+    uint32_t w, h;
+    uint32_t color;
+    uint32_t thick;
+    uint8_t diag;
+    uint8_t _pad0[3];
+} zatex_rule_v2_t;
+
+// Run and rule element sizes: pass sizeof() your struct as stride.
 #define ZATEX_RUN_SIZE_V1 20
-#define ZATEX_RUN_SIZE_CUR 28
+#define ZATEX_RUN_SIZE_CUR 32
+#define ZATEX_RULE_SIZE_V1 16
+#define ZATEX_RULE_SIZE_V2 28
 
 // Typed failure codes for `zatex_layout_t.err_code` (issue #273):
 // each refines one `status` bucket so hosts branch on the retry
@@ -210,56 +265,64 @@ typedef struct zatex_layout {
     int32_t err_code;
 } zatex_layout_t;
 
-// Caps: at most 256 runs / 64 rules per call; larger requests fail
-// with status 7 (limit) without touching the runs buffer (the
-// measured needs still cross in out->nruns/nrules — see status 6/7
-// below). Status 6 (no_space) means need exceeds the smaller of
-// caller buffers and these ceilings: growing caller buffers helps,
-// up to the ceilings. Input is capped at 65536 bytes.
+// Caps: engine ceilings are ZATEX_MAX_RUNS (256), ZATEX_MAX_RULES (64),
+// ZATEX_MAX_GLYPHS (2048), and ZATEX_MAX_INPUT (65536). Caller buffer
+// caps above the engine ceilings are clamped to the ceilings (oversized
+// scratch buffers work cleanly). Status 6 (ZATEX_STATUS_NO_SPACE) means
+// need exceeds the smaller of caller buffers and these ceilings. Status
+// 7 (ZATEX_STATUS_LIMIT) reports invalid request shapes (e.g. a stride
+// or struct size smaller than the frozen v1 prefix).
 //
 // Frozen v1 entry (issue #203): `runs` is an array of `runs_cap`
 // 20-byte v1 slots (`zatex_run_v1_t`). The engine strides 20 and
 // writes the v1 prefix only — never `x_scale`, never `color` — so
 // hosts compiled against the old struct stay bit-identical across
 // dylib updates (they draw unstretched in the ambient paint, exactly
-// as before). Hosts compiled against the 28-byte `zatex_run_t` call
-// `zatex_layout_utf8_ex`.
-// (Declared with the v1 pointer type on purpose: passing a
-// `zatex_run_t` array here warns and scrambles — stride 20 over
-// 28-byte slots.)
-int32_t zatex_layout_utf8(const char *src, size_t src_len, bool display_mode,
-                          const zatex_metrics_t *metrics,
-                          zatex_run_v1_t *runs, size_t runs_cap,
-                          zatex_rule_t *rules, size_t rules_cap,
-                          uint16_t *glyphs, size_t glyphs_cap,
-                          zatex_layout_t *out);
+// as before). Hosts compiled against `zatex_run_t` call
+// `zatex_layout_utf8_ex` or `zatex_layout_utf8_v2`.
+ZATEX_API int32_t zatex_layout_utf8(const char *src, size_t src_len, bool display_mode,
+                                    const zatex_metrics_t *metrics,
+                                    zatex_run_v1_t *runs, size_t runs_cap,
+                                    zatex_rule_t *rules, size_t rules_cap,
+                                    uint16_t *glyphs, size_t glyphs_cap,
+                                    zatex_layout_t *out);
 
 // Stride-negotiated layout (issue #203): identical to
 // `zatex_layout_utf8`, except `runs` elements are `runs_stride`
 // bytes wide — pass sizeof() your run struct
-// (`sizeof(zatex_run_t)`, 28 today).
+// (`sizeof(zatex_run_t)`, 32 today).
 //
 // Stride contract: the engine writes the frozen v1 prefix (bytes
-// 0..20) into every element, `x_scale` (bytes 20..22) only when
-// `runs_stride >= 22`, and `color` (bytes 24..28) only when
-// `runs_stride >= 28`; every other tail byte (including struct
-// padding at 22..24) is left untouched. Strides below 20 fail with
-// status 7 (limit) without touching the runs buffer. A future wider
-// host struct keeps working: the engine never writes past its known
-// 28 bytes and never strides wider than the host's own size.
+// 0..20) into every element, `x_scale` (20..22) when stride >= 22,
+// `color` (24..28) when stride >= 28, `x_shear` (28..30) when stride
+// >= 30, and `mirrored` (30..31) when stride >= 31; every other tail
+// or padding byte is left untouched. Strides below 20 fail with
+// ZATEX_STATUS_LIMIT without touching the runs buffer.
+ZATEX_API int32_t zatex_layout_utf8_ex(const char *src, size_t src_len, bool display_mode,
+                                       const zatex_metrics_t *metrics,
+                                       zatex_run_t *runs, size_t runs_cap, size_t runs_stride,
+                                       zatex_rule_t *rules, size_t rules_cap,
+                                       uint16_t *glyphs, size_t glyphs_cap,
+                                       zatex_layout_t *out);
+
+// Struct-size-checked v2 layout entry: negotiates `metrics_size`,
+// `runs_stride`, `rules_stride`, and `layout_size` so newer dylibs
+// never read or write past older host structs, and hosts can opt into
+// extended rules (`zatex_rule_v2_t`: color, thick, diag) and exact
+// glyph counts via optional `nglyphs_out`.
 //
-// Pairing: hosts wanting `x_scale`/`color` need a dylib exporting
-// this entry — dlsym() it and fall back to `zatex_layout_utf8` when
-// absent (old dylib), drawing unstretched in the ambient paint — or
-// negotiate once via zatex_capabilities() (issue #262) and branch on
-// ZATEX_CAP_X_SCALE/ZATEX_CAP_RUN_COLOR. The v1 entry is safe with
-// any dylib/host mix.
-int32_t zatex_layout_utf8_ex(const char *src, size_t src_len, bool display_mode,
-                             const zatex_metrics_t *metrics,
-                             zatex_run_t *runs, size_t runs_cap, size_t runs_stride,
-                             zatex_rule_t *rules, size_t rules_cap,
-                             uint16_t *glyphs, size_t glyphs_cap,
-                             zatex_layout_t *out);
+// Pass `sizeof(*metrics)`, `sizeof(runs[0])`, `sizeof(rules[0])`, and
+// `sizeof(*out)`. When `rules_stride >= 25` (e.g. sizeof(zatex_rule_v2_t)),
+// diagonal strike rules (`\cancel`/`\bcancel`/`\xcancel`) are emitted
+// instead of skipped. `nglyphs_out` may be NULL; when non-NULL it
+// receives the exact glyph count needed on both OK and space/limit
+// failures (0 if layout did not complete).
+ZATEX_API int32_t zatex_layout_utf8_v2(const char *src, size_t src_len, bool display_mode,
+                                       const zatex_metrics_t *metrics, size_t metrics_size,
+                                       void *runs, size_t runs_cap, size_t runs_stride,
+                                       void *rules, size_t rules_cap, size_t rules_stride,
+                                       uint16_t *glyphs, size_t glyphs_cap, size_t *nglyphs_out,
+                                       zatex_layout_t *out, size_t layout_size);
 
 // Space-failure needs (issue #263): on status 6 (no_space) and
 // status 7 (limit), out->nruns/nrules carry the counts the formula
@@ -286,7 +349,10 @@ int32_t zatex_layout_utf8_ex(const char *src, size_t src_len, bool display_mode,
 #define ZATEX_CAP_RUN_COLOR (1u << 1) // run color tail (stride >= 28)
 #define ZATEX_CAP_NEED_COUNTS (1u << 2) // nruns/nrules needs on status 6/7
 #define ZATEX_CAP_ERR_CODE (1u << 3) // out->err_code written (issue #273)
-uint32_t zatex_capabilities(void);
+#define ZATEX_CAP_RUN_X_SHEAR (1u << 4) // run x_shear tail (stride >= 30)
+#define ZATEX_CAP_RUN_MIRRORED (1u << 5) // run mirrored tail (stride >= 31)
+#define ZATEX_CAP_LAYOUT_V2 (1u << 6) // zatex_layout_utf8_v2 + zatex_rule_v2_t
+ZATEX_API uint32_t zatex_capabilities(void);
 
 // Packed semantic version, ABI-stable (issue #276): major << 16 |
 // minor << 8 | patch with normative widths major 16 bits, minor 8
@@ -295,7 +361,7 @@ uint32_t zatex_capabilities(void);
 // Unpack with (w >> 16), ((w >> 8) & 0xFF), (w & 0xFF). Pre-1.0
 // requires an exact match, not a range. Library version only — the
 // provider word is separate.
-uint32_t zatex_version(void);
+ZATEX_API uint32_t zatex_version(void);
 
 // Host metrics conformance check (issue #194): runs the diagnostic
 // corpus against the host's metrics at font id `font` — no rendering,
@@ -305,8 +371,8 @@ uint32_t zatex_version(void);
 // buf[0..buf_cap], truncated to fit and always NUL-terminated (pass a
 // null buf to count only). Expectations are calibrated for rm (font
 // 0) on the reference font; see docs/ir.md "Metrics conformance".
-int32_t zatex_conform_metrics(const zatex_metrics_t *metrics, uint16_t font,
-                              char *buf, size_t buf_cap);
+ZATEX_API int32_t zatex_conform_metrics(const zatex_metrics_t *metrics, uint16_t font,
+                                        char *buf, size_t buf_cap);
 
 #ifdef __cplusplus
 }

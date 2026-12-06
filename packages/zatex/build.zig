@@ -46,6 +46,8 @@ pub fn build(b: *std.Build) void {
         .root_module = dist_mod,
         .linkage = .static,
     });
+    lib.installHeader(b.path("src/zatex.h"), "zatex.h");
+    lib.installHeader(b.path("src/zatex_fileprovider.h"), "zatex_fileprovider.h");
     // No LTO on the static dist lib (issue #288): on COFF/Windows
     // LTO embeds LLVM bitcode alongside codegen and ~2.4x'd the
     // archive (263KB -> 627KB measured); the size gate counts raw
@@ -73,12 +75,80 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
     });
     // Same diet as the static dist lib (issue #288). LTO only
-    // where the linker supports it: Mach-O links without LLD by
-    // default, so `-flto=full` errors there ("LTO requires using
-    // LLD"); ELF/COFF go through LLD and link fine (verified:
-    // Windows `zig build` green with LTO on).
-    if (target.result.os.tag != .macos) dylib.lto = .full;
+    // where the linker supports it: Mach-O (macOS, iOS, etc.) links
+    // without LLD by default, so `-flto=full` errors there ("LTO
+    // requires using LLD"); ELF/COFF go through LLD and link fine
+    // (verified: Windows `zig build` green with LTO on).
+    if (!target.result.os.tag.isDarwin()) dylib.lto = .full;
     b.installArtifact(dylib);
+
+    // Companion blessed font-metrics provider shared library (issue 13):
+    // dynamic-only (`libzatex_fonts.{dylib,so}` / `zatex_fonts.dll`),
+    // never linked into the core `libzatex.a` archive (so the core size
+    // gate and dist closure stay untouched). Imports the core with
+    // `cabi = false` so it exports ONLY `zatex_fp_*` symbols with zero
+    // duplicate `zatex_layout_*` symbols.
+    const no_cabi_options = b.addOptions();
+    no_cabi_options.addOption(bool, "cabi", false);
+    const fonts_zatex_mod = b.createModule(.{
+        .root_source_file = b.path("src/zatex.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    fonts_zatex_mod.addOptions("build_options", no_cabi_options);
+    const fonts_otmath_mod = b.createModule(.{
+        .root_source_file = b.path("src/otmath.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    const fonts_cff_mod = b.createModule(.{
+        .root_source_file = b.path("src/cff.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    const fonts_fontstack_mod = b.createModule(.{
+        .root_source_file = b.path("src/fontstack.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    fonts_fontstack_mod.addImport("zatex", fonts_zatex_mod);
+    fonts_fontstack_mod.addImport("otmath", fonts_otmath_mod);
+    const fonts_fileprovider_mod = b.createModule(.{
+        .root_source_file = b.path("src/fileprovider.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    fonts_fileprovider_mod.addImport("zatex", fonts_zatex_mod);
+    fonts_fileprovider_mod.addImport("otmath", fonts_otmath_mod);
+    fonts_fileprovider_mod.addImport("fontstack", fonts_fontstack_mod);
+    fonts_fileprovider_mod.addImport("cff", fonts_cff_mod);
+    const fonts_mod = b.createModule(.{
+        .root_source_file = b.path("src/fileprovider_c.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+        .link_libc = true,
+    });
+    fonts_mod.addImport("zatex", fonts_zatex_mod);
+    fonts_mod.addImport("fileprovider", fonts_fileprovider_mod);
+    const fonts_dylib = b.addLibrary(.{
+        .name = "zatex_fonts",
+        .root_module = fonts_mod,
+        .linkage = .dynamic,
+    });
+    // LTO on ELF only: Mach-O links without LLD (`-flto=full` errors),
+    // and COFF/MinGW + `-lc` hits undefined MinGW CRT symbols under full LTO.
+    if (target.result.ofmt == .elf) fonts_dylib.lto = .full;
+    fonts_dylib.installHeader(b.path("src/zatex_fileprovider.h"), "zatex_fileprovider.h");
+    const install_fonts_dylib = b.addInstallArtifact(fonts_dylib, .{});
+    b.getInstallStep().dependOn(&install_fonts_dylib.step);
+    const fonts_step = b.step("fonts", "Build the companion zatex_fonts shared library (blessed file-based metrics provider)");
+    fonts_step.dependOn(&install_fonts_dylib.step);
 
     const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);

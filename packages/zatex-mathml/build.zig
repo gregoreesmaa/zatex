@@ -16,6 +16,12 @@ pub fn build(b: *std.Build) void {
         .cabi = false,
     });
 
+    const zatex_dist_dep = b.dependency("zatex", .{
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .cabi = false,
+    });
+
     const mod = b.addModule("zatex_mathml", .{
         .root_source_file = b.path("src/zatex_mathml.zig"),
         .target = target,
@@ -33,13 +39,14 @@ pub fn build(b: *std.Build) void {
         // debug info that otherwise rides the static archive.
         .strip = true,
     });
-    dist_mod.addImport("zatex", zatex_dep.module("zatex"));
+    dist_mod.addImport("zatex", zatex_dist_dep.module("zatex"));
 
     const lib = b.addLibrary(.{
         .name = "zatex_mathml",
         .root_module = dist_mod,
         .linkage = .static,
     });
+    lib.installHeader(b.path("src/zatex_mathml.h"), "zatex_mathml.h");
     // No LTO on the static dist lib (issue #288): same COFF/bitcode
     // measurement as the core — LTO grows archives, so strip (above)
     // is the static diet.
@@ -65,7 +72,7 @@ pub fn build(b: *std.Build) void {
     // LLD"); ELF/COFF go through LLD and link fine. Core precedent
     // in `packages/zatex/build.zig` (CI `test` job builds both dist
     // libs via `tools/check_dist_closure.sh`).
-    if (target.result.os.tag != .macos) dylib.lto = .full;
+    if (!target.result.os.tag.isDarwin()) dylib.lto = .full;
     b.installArtifact(dylib);
 
     const mod_tests = b.addTest(.{ .root_module = mod });

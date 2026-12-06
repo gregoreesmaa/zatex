@@ -190,22 +190,6 @@ fn renderInto(
         canvas.fillRect(rx, ry, rw, rh);
     }
 
-    // Cancel strikes paint over the body (pinned 0.18.7 `enclose.ts`:
-    // "Write the \cancel stroke on top of inner"); rect rules never
-    // overlap ink and stay underneath.
-    for (layout.rules) |r| {
-        if (r.diag == .none) continue;
-        const rx = @as(f64, @floatFromInt(r.x)) * s + pad + shift;
-        const rw = @as(f64, @floatFromInt(r.w)) * s;
-        const rh = @as(f64, @floatFromInt(r.h)) * s;
-        paint.setStroke(canvas, r.color);
-        // Canvas y of the rect's top and bottom edges (Quartz y-up).
-        const y_top = H - (@as(f64, @floatFromInt(r.y)) * s + pad_top);
-        const y_bot = y_top - rh;
-        const t = @as(f64, @floatFromInt(r.thick)) * s;
-        if (r.diag == .up) canvas.strokeLine(rx, y_bot, rx + rw, y_top, t) else canvas.strokeLine(rx, y_top, rx + rw, y_bot, t);
-    }
-
     // Runs: one backend run per (run size, face) group, glyph origins
     // stepped with the same integer advances the core measured, scaled
     // once to pixels. Grouping is a stable partition by face (issue
@@ -281,6 +265,22 @@ fn renderInto(
             }
             gi += n;
         }
+    }
+
+    // Cancel strikes paint over the body (pinned 0.18.7 `enclose.ts`:
+    // "Write the \cancel stroke on top of inner"); rect rules never
+    // overlap ink and stay underneath.
+    for (layout.rules) |r| {
+        if (r.diag == .none) continue;
+        const rx = @as(f64, @floatFromInt(r.x)) * s + pad + shift;
+        const rw = @as(f64, @floatFromInt(r.w)) * s;
+        const rh = @as(f64, @floatFromInt(r.h)) * s;
+        paint.setStroke(canvas, r.color);
+        // Canvas y of the rect's top and bottom edges (Quartz y-up).
+        const y_top = H - (@as(f64, @floatFromInt(r.y)) * s + pad_top);
+        const y_bot = y_top - rh;
+        const t = @as(f64, @floatFromInt(r.thick)) * s;
+        if (r.diag == .up) canvas.strokeLine(rx, y_bot, rx + rw, y_top, t) else canvas.strokeLine(rx, y_top, rx + rw, y_bot, t);
     }
 }
 

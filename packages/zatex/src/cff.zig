@@ -94,6 +94,23 @@ fn tag(a: u8, b: u8, c: u8, d: u8) u32 {
     return (@as(u32, a) << 24) | (@as(u32, b) << 16) | (@as(u32, c) << 8) | d;
 }
 
+fn floatToUsize(v: f64, max_val: usize) ?usize {
+    if (!std.math.isFinite(v) or v < 0) return null;
+    const cap: usize = @min(max_val, @as(usize, 1) << 52);
+    if (v > @as(f64, @floatFromInt(cap))) return null;
+    return @intFromFloat(v);
+}
+
+fn floatToI32(v: f64) ?i32 {
+    if (!std.math.isFinite(v)) return null;
+    if (v < @as(f64, @floatFromInt(std.math.minInt(i32))) or
+        v > @as(f64, @floatFromInt(std.math.maxInt(i32))))
+    {
+        return null;
+    }
+    return @intFromFloat(v);
+}
+
 const ReadIndex = struct { idx: Index, next: usize };
 
 /// Read the INDEX header at absolute `off`.
@@ -103,9 +120,9 @@ fn readIndex(bytes: []const u8, off: usize) Error!ReadIndex {
     if (off + 2 >= bytes.len) return error.Truncated;
     const os = bytes[off + 2];
     if (os < 1 or os > 4) return error.UnsupportedFont;
-    const offsets = off + 3;
-    const base = offsets + (count + 1) * os;
-    if (base < offsets or base > bytes.len) return error.Truncated;
+    const offsets = std.math.add(usize, off, 3) catch return error.Truncated;
+    const base = std.math.add(usize, offsets, (@as(usize, count) + 1) * os) catch return error.Truncated;
+    if (base > bytes.len) return error.Truncated;
     return .{
         .idx = .{ .count = count, .off_size = os, .offsets = offsets, .base = base },
         .next = base, // refined below once object extents are known
@@ -183,6 +200,7 @@ fn dictNum(bytes: []const u8, pc: usize) Error!DictNum {
                     const d: f64 = @floatFromInt(n);
                     if (in_exp) {
                         exp = exp * 10 + @as(i32, @intCast(n));
+                        if (exp > 308) return error.UnsupportedFont;
                     } else if (in_frac) {
                         v += d * frac;
                         frac *= 0.1;
@@ -239,10 +257,10 @@ fn scanTop(bytes: []const u8, start: usize, end: usize) Error!TopInfo {
             n = 0;
             pc += 2;
         } else if (b <= 21) {
-            if (b == 17 and n >= 1) info.charstrings = @intFromFloat(stack[n - 1]);
+            if (b == 17 and n >= 1) info.charstrings = floatToUsize(stack[n - 1], bytes.len) orelse return error.UnsupportedFont;
             if (b == 18 and n >= 2) {
-                info.priv_size = @intFromFloat(stack[n - 2]);
-                info.priv_off = @intFromFloat(stack[n - 1]);
+                info.priv_size = floatToUsize(stack[n - 2], bytes.len) orelse return error.UnsupportedFont;
+                info.priv_off = floatToUsize(stack[n - 1], bytes.len) orelse return error.UnsupportedFont;
             }
             n = 0;
             pc += 1;
@@ -271,7 +289,7 @@ fn scanPrivate(bytes: []const u8, start: usize, end: usize) Error!?usize {
             n = 0;
             pc += 2;
         } else if (b <= 21) {
-            if (b == 19 and n >= 1) subrs = @intFromFloat(stack[n - 1]);
+            if (b == 19 and n >= 1) subrs = floatToUsize(stack[n - 1], bytes.len) orelse return error.UnsupportedFont;
             n = 0;
             pc += 1;
         } else {
@@ -314,15 +332,19 @@ pub fn load(bytes: []const u8) Error!CffFont {
     const info = try scanTop(bytes, top_span.start, top_span.end);
     if (info.is_cid) return error.UnsupportedFont; // CID-keyed: no GID==index rule
     const cs_off = info.charstrings orelse return error.UnsupportedFont;
-    const cs_idx = try readIndex(bytes, cff + cs_off);
+    const cs_abs = std.math.add(usize, cff, cs_off) catch return error.Truncated;
+    const cs_idx = try readIndex(bytes, cs_abs);
     if (cs_idx.idx.count == 0) return error.UnsupportedFont;
 
     var lsub = Index.empty();
     if (info.priv_off) |po| {
         const ps = info.priv_size orelse return error.Truncated;
-        if (cff + po + ps > bytes.len) return error.Truncated;
-        if (try scanPrivate(bytes, cff + po, cff + po + ps)) |so| {
-            lsub = (try readIndex(bytes, cff + po + so)).idx;
+        const priv_abs = std.math.add(usize, cff, po) catch return error.Truncated;
+        const priv_end = std.math.add(usize, priv_abs, ps) catch return error.Truncated;
+        if (priv_end > bytes.len) return error.Truncated;
+        if (try scanPrivate(bytes, priv_abs, priv_end)) |so| {
+            const sub_abs = std.math.add(usize, priv_abs, so) catch return error.Truncated;
+            lsub = (try readIndex(bytes, sub_abs)).idx;
         }
     }
     return .{
@@ -333,6 +355,8 @@ pub fn load(bytes: []const u8) Error!CffFont {
         .num_glyphs = cs_idx.idx.count,
     };
 }
+
+const max_ops: u32 = 4096;
 
 const Interp = struct {
     font: *const CffFont,
@@ -349,6 +373,7 @@ const Interp = struct {
     width_done: bool = false,
     stems: u32 = 0,
     depth: u8 = 0,
+    ops: u32 = 0,
     done: bool = false,
     frame_end: bool = false,
     rand_state: u32 = 0x12345678,
@@ -463,7 +488,8 @@ const Interp = struct {
 
     fn callSubr(self: *Interp, table: Index, num: f64) Error!void {
         if (table.count == 0) return error.BadCharstring;
-        const idx = @as(i64, @intFromFloat(num)) + subrBias(table.count);
+        const subr_num = floatToI32(num) orelse return error.BadCharstring;
+        const idx = @as(i64, subr_num) + subrBias(table.count);
         if (idx < 0 or idx >= table.count) return error.BadCharstring;
         if (self.depth >= 10) return error.BadCharstring;
         const span = try indexAt(self.font.bytes, table, @intCast(idx));
@@ -482,6 +508,8 @@ const Interp = struct {
         const bytes = self.font.bytes;
         var pc = pc0;
         while (!self.done and !self.frame_end and pc < end) {
+            if (self.ops >= max_ops) return error.BadCharstring;
+            self.ops += 1;
             const b = bytes[pc];
             pc += 1;
             if (b >= 32 and b <= 246) {
@@ -776,16 +804,19 @@ const Interp = struct {
             },
             29 => { // index
                 const ni = try self.pop();
-                const k: usize = @intFromFloat(@max(0, ni));
+                if (!std.math.isFinite(ni)) return error.BadCharstring;
+                const k = floatToUsize(@max(0.0, ni), self.nstack) orelse return error.BadCharstring;
                 if (k >= self.nstack) return error.BadCharstring;
                 try self.push(self.stack[self.nstack - 1 - k]);
             },
             30 => { // roll
                 const jj = try self.pop();
                 const nn = try self.pop();
-                const n: usize = @intFromFloat(@max(0, nn));
+                if (!std.math.isFinite(nn) or !std.math.isFinite(jj)) return error.BadCharstring;
+                const n = floatToUsize(@max(0.0, nn), self.nstack) orelse return error.BadCharstring;
                 if (n > self.nstack or n == 0) return error.BadCharstring;
-                var j = @mod(@as(i64, @intFromFloat(jj)), @as(i64, @intCast(n)));
+                const j_int = floatToI32(jj) orelse return error.BadCharstring;
+                var j = @mod(@as(i64, j_int), @as(i64, @intCast(n)));
                 while (j > 0) : (j -= 1) {
                     const t = self.stack[self.nstack - 1];
                     std.mem.copyBackwards(f64, self.stack[self.nstack - n + 1 .. self.nstack], self.stack[self.nstack - n .. self.nstack - 1]);
@@ -801,13 +832,11 @@ const Interp = struct {
                 if (e == 20) {
                     const ii = try self.pop();
                     const v = try self.pop();
-                    const k: usize = @intFromFloat(ii);
-                    if (k >= self.transient.len) return error.BadCharstring;
+                    const k = floatToUsize(ii, self.transient.len - 1) orelse return error.BadCharstring;
                     self.transient[k] = v;
                 } else {
                     const ii = try self.pop();
-                    const k: usize = @intFromFloat(ii);
-                    if (k >= self.transient.len) return error.BadCharstring;
+                    const k = floatToUsize(ii, self.transient.len - 1) orelse return error.BadCharstring;
                     try self.push(self.transient[k]);
                 }
             },
@@ -892,7 +921,9 @@ pub fn outline(font: *const CffFont, glyph: u16, out: []Seg) Error![]Seg {
 /// Scale a font-unit value to core thousandths (1000/upm). Shared by
 /// every outline-to-metrics conversion so providers and backends agree.
 pub fn scale1000(upm: u16, v: i32) i32 {
-    return @divTrunc(v * 1000, upm);
+    if (upm == 0) return 0;
+    const s = @divTrunc(@as(i64, v) * 1000, upm);
+    return @intCast(std.math.clamp(s, @as(i64, std.math.minInt(i32)), @as(i64, std.math.maxInt(i32))));
 }
 
 /// True ink extents from CFF outlines, scaled to core thousandths:
@@ -904,8 +935,8 @@ pub fn extents1000(font: *const CffFont, upm: u16, glyph: u16, scratch: []Seg) [
     const b = bb orelse return .{ 0, 0 };
     const top = b[3];
     const bot = b[1];
-    const ha: i32 = if (top <= 0) 0 else scale1000(upm, @intFromFloat(@ceil(top)));
-    const db: i32 = if (bot >= 0) 0 else scale1000(upm, @intFromFloat(@ceil(-bot)));
+    const ha: i32 = if (top <= 0) 0 else scale1000(upm, floatToI32(@ceil(top)) orelse return .{ 0, 0 });
+    const db: i32 = if (bot >= 0) 0 else scale1000(upm, floatToI32(@ceil(-bot)) orelse return .{ 0, 0 });
     return .{ ha, db };
 }
 
@@ -918,11 +949,15 @@ pub fn extents1000(font: *const CffFont, upm: u16, glyph: u16, scratch: []Seg) [
 pub fn inkBounds1000(font: *const CffFont, upm: u16, glyph: u16, scratch: []Seg) [4]i32 {
     const bb = outlineBbox(font, glyph, scratch) catch return .{ 0, 0, 0, 0 };
     const b = bb orelse return .{ 0, 0, 0, 0 };
+    const x0 = floatToI32(@floor(b[0])) orelse return .{ 0, 0, 0, 0 };
+    const y0 = floatToI32(@floor(b[1])) orelse return .{ 0, 0, 0, 0 };
+    const x1 = floatToI32(@ceil(b[2])) orelse return .{ 0, 0, 0, 0 };
+    const y1 = floatToI32(@ceil(b[3])) orelse return .{ 0, 0, 0, 0 };
     return .{
-        scale1000(upm, @intFromFloat(@floor(b[0]))),
-        scale1000(upm, @intFromFloat(@floor(b[1]))),
-        scale1000(upm, @intFromFloat(@ceil(b[2]))),
-        scale1000(upm, @intFromFloat(@ceil(b[3]))),
+        scale1000(upm, x0),
+        scale1000(upm, y0),
+        scale1000(upm, x1),
+        scale1000(upm, y1),
     };
 }
 
@@ -941,6 +976,7 @@ pub fn outlineBbox(font: *const CffFont, glyph: u16, scratch: []Seg) Error!?[4]f
         var k: usize = 0;
         while (k < 4) : (k += 1) {
             if (!s.is_curve and (k == 1 or k == 2)) continue;
+            if (!std.math.isFinite(s.x[k]) or !std.math.isFinite(s.y[k])) return error.BadCharstring;
             x0 = @min(x0, s.x[k]);
             y0 = @min(y0, s.y[k]);
             x1 = @max(x1, s.x[k]);
@@ -990,4 +1026,151 @@ test "every fixture glyph executes without error" {
     // draw. Bounds are wide on purpose — this is a no-crash sweep, and
     // exact bboxes are checked against CoreText in sw_backend's test.
     try std.testing.expect(blanks < font.num_glyphs / 2);
+}
+
+fn buildMinimalCffSfnt(buf: []u8, cff_data: []const u8) []const u8 {
+    var pos: usize = 0;
+    const w8 = struct {
+        fn f(b: []u8, p: *usize, v: u8) void {
+            b[p.*] = v;
+            p.* += 1;
+        }
+    }.f;
+    const w16 = struct {
+        fn f(b: []u8, p: *usize, v: u16) void {
+            b[p.*] = @intCast(v >> 8);
+            b[p.* + 1] = @intCast(v & 0xFF);
+            p.* += 2;
+        }
+    }.f;
+    const w32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            b[p.*] = @intCast(v >> 24);
+            b[p.* + 1] = @intCast((v >> 16) & 0xFF);
+            b[p.* + 2] = @intCast((v >> 8) & 0xFF);
+            b[p.* + 3] = @intCast(v & 0xFF);
+            p.* += 4;
+        }
+    }.f;
+    // sfnt header: OTTO + 1 table ('CFF ')
+    w32(buf, &pos, 0x4F54544F);
+    w16(buf, &pos, 1);
+    w16(buf, &pos, 0);
+    w16(buf, &pos, 0);
+    w16(buf, &pos, 0);
+    const cff_off: u32 = 12 + 16;
+    w32(buf, &pos, 0x43464620);
+    w32(buf, &pos, 0);
+    w32(buf, &pos, cff_off);
+    w32(buf, &pos, @intCast(cff_data.len));
+    for (cff_data) |c| w8(buf, &pos, c);
+    return buf[0..pos];
+}
+
+test "cff malformed inputs: count=65535, huge BCD exp, NaN/Inf, subr-bomb" {
+    // 1. Float conversion guards reject NaN, Inf, and out-of-range values.
+    try std.testing.expectEqual(@as(?i32, null), floatToI32(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(?i32, null), floatToI32(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(?i32, null), floatToI32(-std.math.inf(f64)));
+    try std.testing.expectEqual(@as(?i32, null), floatToI32(1e20));
+    try std.testing.expectEqual(@as(?usize, null), floatToUsize(std.math.nan(f64), 100));
+    try std.testing.expectEqual(@as(?usize, null), floatToUsize(std.math.inf(f64), 100));
+    try std.testing.expectEqual(@as(?usize, null), floatToUsize(-1.0, 100));
+    try std.testing.expectEqual(@as(?usize, null), floatToUsize(101.0, 100));
+
+    // 2. count=65535 in CFF INDEX does not overflow u16.
+    const idx_overflow = [_]u8{ 0xFF, 0xFF, 0x04, 0x01 };
+    try std.testing.expectError(error.Truncated, readIndex(&idx_overflow, 0));
+
+    // 3. Huge BCD real exponent (1e9999999) in Top DICT is rejected without hanging.
+    var buf: [512]u8 = undefined;
+    const huge_bcd_cff = [_]u8{
+        0x01, 0x00, 0x04, 0x01,
+        0x00, 0x01, 0x01, 0x01, 0x02, 'X', // Name INDEX
+        0x00, 0x01, 0x01, 0x01, 0x08, // Top DICT INDEX (7 bytes)
+        30,   0x1B, 0x99, 0x99, 0x99, 0x9F, 17, // BCD 1e9999999 -> CharStrings op
+        0x00, 0x00, // String INDEX
+        0x00, 0x00, // GlobalSubrs INDEX
+    };
+    try std.testing.expectError(error.UnsupportedFont, load(buildMinimalCffSfnt(&buf, &huge_bcd_cff)));
+
+    // 4. Charstring producing Inf via repeated squaring (mul) -> transient put/get & bbox stay safe.
+    // Push 30000 (28, 0x75, 0x30), then 6x (dup, mul) -> ~30000^64 > 1e286 -> 7th overflows to +Inf.
+    var inf_cff: [128]u8 = undefined;
+    var p: usize = 0;
+    const push_bytes = struct {
+        fn f(dst: []u8, idx: *usize, src: []const u8) void {
+            for (src) |b| {
+                dst[idx.*] = b;
+                idx.* += 1;
+            }
+        }
+    }.f;
+    push_bytes(&inf_cff, &p, &.{
+        0x01, 0x00, 0x04, 0x01,
+        0x00, 0x01, 0x01, 0x01, 0x02, 'X', // Name
+        0x00, 0x01, 0x01, 0x01, 0x03, 160, 17, // Top: CharStrings at offset 21 (21+139=160)
+        0x00, 0x00, // String
+        0x00, 0x00, // GlobalSubrs
+    });
+    // CharStrings at offset 21: 1 glyph (3 + 7*4 + 3 = 34 bytes)
+    const cs_body = [_]u8{
+        28, 0x75, 0x30, // 30000
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul
+        12, 27, 12, 24, // dup mul -> +Inf
+        12, 21, // get(Inf) -> must return BadCharstring, not panic
+        14, // endchar
+    };
+    push_bytes(&inf_cff, &p, &.{ 0x00, 0x01, 0x01, 0x01, @intCast(1 + cs_body.len) });
+    push_bytes(&inf_cff, &p, &cs_body);
+    const inf_font = try load(buildMinimalCffSfnt(&buf, inf_cff[0..p]));
+    var scratch: [64]Seg = undefined;
+    try std.testing.expectError(error.BadCharstring, outline(&inf_font, 0, &scratch));
+    try std.testing.expectEqual([4]i32{ 0, 0, 0, 0 }, inkBounds1000(&inf_font, 1000, 0, &scratch));
+    try std.testing.expectEqual([2]i32{ 0, 0 }, extents1000(&inf_font, 1000, 0, &scratch));
+
+    // 5. Subr-bomb (4^7 = 16384 calls within depth <= 10) hits max_ops budget instantaneously.
+    var bomb_cff: [256]u8 = undefined;
+    p = 0;
+    push_bytes(&bomb_cff, &p, &.{
+        0x01, 0x00, 0x04, 0x01,
+        0x00, 0x01, 0x01, 0x01, 0x02, 'X', // Name
+        0x00, 0x01, 0x01, 0x01, 0x05, 28, 0, 0, 17, // Top: CharStrings offset patched below
+        0x00, 0x00, // String
+    });
+    const cs_patch = 16;
+    // GlobalSubrs INDEX: 8 subrs
+    push_bytes(&bomb_cff, &p, &.{ 0x00, 0x08, 0x01 });
+    var off: u8 = 1;
+    for (0..7) |_| {
+        bomb_cff[p] = off;
+        p += 1;
+        off += 9;
+    }
+    bomb_cff[p] = off;
+    p += 1;
+    bomb_cff[p] = off + 1;
+    p += 1;
+    for (0..7) |k| {
+        const next_enc: u8 = @intCast((k + 1) + 32);
+        for (0..4) |_| {
+            bomb_cff[p] = next_enc;
+            bomb_cff[p + 1] = 29; // callgsubr
+            p += 2;
+        }
+        bomb_cff[p] = 11; // return
+        p += 1;
+    }
+    bomb_cff[p] = 11; // leaf return
+    p += 1;
+    bomb_cff[cs_patch] = @intCast(p >> 8);
+    bomb_cff[cs_patch + 1] = @intCast(p & 0xFF);
+    push_bytes(&bomb_cff, &p, &.{ 0x00, 0x01, 0x01, 0x01, 0x04, 32, 29, 14 });
+    const bomb_font = try load(buildMinimalCffSfnt(&buf, bomb_cff[0..p]));
+    try std.testing.expectError(error.BadCharstring, outline(&bomb_font, 0, &scratch));
 }

@@ -10,10 +10,10 @@ GitHub release assets (built by `.github/workflows/release.yml`);
 this is the blessed path from release asset to working host setup.
 No more hand-rolled install locations or per-host dlopen snowflakes.
 
-Status: issue #259 is closed (the release workflow above exists),
-but no `v*` tag has been pushed yet, so no release assets exist.
-The first `v*` tag publishes the first binaries; until then every
-host builds from source and pins per §4 below.
+Status: issue #259 is closed (the release workflow above publishes
+versioned binaries on every `v*` tag; `v0.0.0` is the initial
+pre-1.0 tag). Hosts building unreleased commits from source pin per
+§5 below.
 
 ## 1. Get the asset
 
@@ -130,13 +130,13 @@ code:
   engine errors stay host policy (render red or fall back to literal
   — see `docs/parity.md` "Error fallback").
 
-## 5. Building from source (the only path until the first tag)
+## 5. Building from source
 
 Zig 0.16.0, `cd packages/zatex && zig build` → `zig-out/lib/`
 (`libzatex.a` + `libzatex.dylib`/`.so`) with `src/zatex.h` as the
-header. Pin the source by tag once tags exist — never by `main` —
-and record the tag where you record the `zatex_version()` you
-validated against. Until the first `v*` tag, pin by commit SHA
+header. Pin releases by `v*` tag — never by `main` — and record the
+tag where you record the `zatex_version()` you validated against.
+When building unreleased commits between tags, pin by commit SHA
 instead:
 
 ```sh
@@ -149,9 +149,8 @@ git rev-parse HEAD  # record this SHA alongside the checksums
 
 Keep the SHA, the checksums, and the `zatex_version()` word in one
 place (e.g. your lockfile): re-verify all three on every engine
-update. After the first `v*` tag this recipe stays valid, with the
-tag replacing the SHA and the release `SHA256SUMS` replacing the
-local checksums.
+update. For tagged releases, the tag replaces the SHA and the
+release `SHA256SUMS` replaces the local checksums.
 
 ## 6. Host CI: the scripted test double (issue #274)
 

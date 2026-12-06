@@ -30,6 +30,13 @@ fn toStatus(e: zatex.LayoutError) i32 {
     };
 }
 
+/// C ABI version word for `zatex-mathml` (`dlopen` host negotiation).
+pub const ABI_VERSION: u32 = 1;
+
+export fn zatex_mathml_abi_version() u32 {
+    return ABI_VERSION;
+}
+
 /// MathML Core serialization into caller-owned `out`. Returns the
 /// byte count, or a negative status on error.
 export fn zatex_mathml_utf8(
@@ -43,6 +50,32 @@ export fn zatex_mathml_utf8(
     if (src_len > zatex.max_input_len) return -STATUS_TOO_LONG;
     const src = (src_ptr orelse return -STATUS_NO_SPACE)[0..src_len];
     const s = mathml_mod.render(src, .{ .display_mode = display_mode }, out) catch |e| return -toStatus(e);
+    return @intCast(s.len);
+}
+
+/// Extended MathML Core serialization into caller-owned `out`.
+///
+/// Supports buffer-size probing (`out_ptr == null` or `out_cap` too
+/// small): on `STATUS_NO_SPACE`, writes the required byte capacity to
+/// `need_out` (if non-null) and returns `-STATUS_NO_SPACE`. On parse
+/// error, writes the byte offset in `src` to `err_offset_out` (if
+/// non-null) and returns `-status`. On success, writes the output byte
+/// count to `need_out` (if non-null) and returns the byte count.
+export fn zatex_mathml_utf8_ex(
+    src_ptr: ?[*]const u8,
+    src_len: usize,
+    display_mode: bool,
+    out_ptr: ?[*]u8,
+    out_cap: usize,
+    need_out: ?*usize,
+    err_offset_out: ?*usize,
+) isize {
+    if (need_out) |p| p.* = 0;
+    if (err_offset_out) |p| p.* = 0;
+    if (src_len > zatex.max_input_len) return -STATUS_TOO_LONG;
+    const src = (src_ptr orelse return -STATUS_NO_SPACE)[0..src_len];
+    const out: []u8 = if (out_ptr) |p| p[0..out_cap] else &.{};
+    const s = mathml_mod.renderEx(src, .{ .display_mode = display_mode }, out, need_out, err_offset_out) catch |e| return -toStatus(e);
     return @intCast(s.len);
 }
 
@@ -93,4 +126,37 @@ test "cabi mathml display flag selects the block envelope" {
     const n_inline = zatex_mathml_utf8(src.ptr, src.len, false, &out, out.len);
     try std.testing.expect(n_inline > 0);
     try std.testing.expect(std.mem.indexOf(u8, out[0..@intCast(n_inline)], "display=\"block\"") == null);
+}
+
+test "cabi mathml abi version is 1" {
+    try std.testing.expectEqual(@as(u32, 1), zatex_mathml_abi_version());
+}
+
+test "cabi mathml_ex probes size and retries cleanly" {
+    const src = "\\frac{a+b}{c+d}";
+    var need: usize = 0;
+    var err_off: usize = 99;
+    const probe = zatex_mathml_utf8_ex(src.ptr, src.len, false, null, 0, &need, &err_off);
+    try std.testing.expectEqual(-STATUS_NO_SPACE, probe);
+    try std.testing.expect(need > 0);
+    try std.testing.expectEqual(@as(usize, 0), err_off);
+
+    var buf: [1024]u8 = undefined;
+    try std.testing.expect(need <= buf.len);
+    var wrote_need: usize = 0;
+    const n = zatex_mathml_utf8_ex(src.ptr, src.len, false, &buf, need, &wrote_need, &err_off);
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqual(@as(usize, @intCast(n)), wrote_need);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "<mfrac>") != null);
+}
+
+test "cabi mathml_ex reports parse error offset" {
+    const src = "x + \\nope";
+    var out: [512]u8 = undefined;
+    var need: usize = 99;
+    var err_off: usize = 0;
+    const n = zatex_mathml_utf8_ex(src.ptr, src.len, false, &out, out.len, &need, &err_off);
+    try std.testing.expectEqual(-STATUS_INVALID, n);
+    try std.testing.expectEqual(@as(usize, 0), need);
+    try std.testing.expectEqual(@as(usize, 4), err_off);
 }

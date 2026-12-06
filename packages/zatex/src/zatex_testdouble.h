@@ -10,9 +10,9 @@
 //
 // Drop-in usage: dlopen libzatex_test where you would dlopen
 // libzatex (same symbols, same structs — this header includes
-// zatex.h). Capabilities report X_SCALE | RUN_COLOR | NEED_COUNTS
-// and the version packs 0.0.0, matching the source the double was
-// cut from.
+// zatex.h). Capabilities report X_SCALE | RUN_COLOR | NEED_COUNTS |
+// ERR_CODE and the version packs 0.0.0, matching the source the
+// double was cut from.
 //
 // Script inputs (pass exactly these bytes as the formula):
 #ifndef ZATEX_TESTDOUBLE_H
@@ -25,16 +25,27 @@
 // x_scale 2000 and run 2 carries color 0xFF0000FF, so `_ex` hosts
 // observe tail delivery; v1 readers see the same heads.
 #define ZATEX_TD_HELLO "\\frac{a}{b}+x^2"
-// Forced STATUS_NO_SPACE with nruns/nrules needs, buffers
-// untouched: grow the buffers (to at least the needs) and retry.
+// Forced STATUS_NO_SPACE (ZATEX_ERR_OVERFLOW_RUNS) with nruns/nrules
+// needs, buffers untouched: grow the buffers (to at least the needs)
+// and retry.
 #define ZATEX_TD_NOSPACE "__ZATEX_TD_NOSPACE__"
-// Forced STATUS_LIMIT with over-ceiling needs (300 runs, 70 rules):
-// even maximum buffers cannot succeed — fail with a message.
+// Forced STATUS_NO_SPACE (ZATEX_ERR_OVERFLOW_GLYPHS) with nruns/nrules
+// needs, buffers untouched: grow the glyph buffer and retry.
+#define ZATEX_TD_ERR_GLYPHS "__ZATEX_TD_ERR_GLYPHS__"
+// Forced STATUS_NO_SPACE (ZATEX_ERR_NO_SPACE) with zeroed counts,
+// buffers untouched: engine-pool exhaustion (unretryable).
+#define ZATEX_TD_ERR_NO_SPACE "__ZATEX_TD_ERR_NO_SPACE__"
+// Forced STATUS_LIMIT (ZATEX_ERR_LIMIT) with over-ceiling needs
+// (300 runs, 70 rules): even maximum buffers cannot succeed — fail
+// with a message.
 #define ZATEX_TD_LIMIT "__ZATEX_TD_LIMIT__"
-// Forced STATUS_INVALID with err_offset 5 and a static message:
-// render the source plus the message bytes as real text (the
-// throwOnError:false-style fallback).
+// Forced STATUS_INVALID (ZATEX_ERR_BAD_TEX) with err_offset 5 and a
+// static message: render the source plus the message bytes as real
+// text (the throwOnError:false-style fallback).
 #define ZATEX_TD_BAD "__ZATEX_TD_BAD__"
+// Forced STATUS_UNSUPPORTED (ZATEX_ERR_UNSUPPORTED_CMD) with
+// err_offset 0 and a static message: unsupported-command fallback.
+#define ZATEX_TD_ERR_UNSUPPORTED "__ZATEX_TD_ERR_UNSUPPORTED__"
 
 // Anything else is STATUS_INVALID (offset 0): the double only
 // speaks its script. zatex_conform_metrics is scripted too: font 0

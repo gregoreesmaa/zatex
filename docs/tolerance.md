@@ -90,7 +90,7 @@ exactly that error variant (positions are intentionally uncompared on
 these rows). A divergence that stops diverging (KaTeX changes, or we
 close the gap) fails loudly: unexpected acceptance of a `katex_only`
 row is an error, forcing the row back to full agreement. This section
-is the catalog: 24 rows, grouped by cause.
+is the catalog: 25 rows, grouped by cause.
 
 - Expanded-buffer positions (`ko-111-*`, 14 rows: `ko-111-thin`,
   `ko-111-thick`, `ko-111-med`, `ko-111-boxed`, `ko-111-dotsi`,
@@ -101,10 +101,11 @@ is the catalog: 24 rows, grouped by cause.
   buffer (e.g. 23 for a 4-character input) — no source offset can
   equal it, so agreement is ungateable. We reject `Invalid` at the
   use-site token.
-- End-of-input positions (5 rows: `text-dollar`, `textb-dollar`,
-  `hbox-dollar`, `text-paren-unclosed`, `text-jmath-rej`): KaTeX
-  reports end-of-input for these text/box `$`-and-delimiter errors;
-  ours reports the offending token. We reject `Invalid` either way.
+- End-of-input positions (6 rows: `text-dollar`, `textb-dollar`,
+  `hbox-dollar`, `raisebox-dollar`, `text-paren-unclosed`,
+  `text-jmath-rej`): KaTeX reports end-of-input for these text/box
+  `$`-and-delimiter errors; ours reports the offending token. We
+  reject `Invalid` either way.
 - `maxexpand-loop`: KaTeX surfaces a position-less `ParseError`
   ("Too many expansions..."); we surface the distinct
   `ExpansionLimit` variant, matching the `maxExpand` contract.

@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption([]const u8, "fixture_font", fixture_font);
 
     const mod = b.addModule("zatex_svg", .{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/zatex_svg.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -43,9 +43,20 @@ pub fn build(b: *std.Build) void {
     mod.addImport("fontstack", zatex_dep.module("fontstack"));
     mod.addImport("cff", zatex_dep.module("cff"));
 
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    exe_mod.addImport("zatex", zatex_dep.module("zatex"));
+    exe_mod.addImport("fontstack", zatex_dep.module("fontstack"));
+    exe_mod.addImport("cff", zatex_dep.module("cff"));
+    exe_mod.addImport("zatex_svg", mod);
+
     const exe = b.addExecutable(.{
         .name = "zatex-svg",
-        .root_module = mod,
+        .root_module = exe_mod,
     });
     b.installArtifact(exe);
 
@@ -58,20 +69,11 @@ pub fn build(b: *std.Build) void {
     // v0.0.0 were empty shells with no linkable symbols and have
     // been withdrawn from the release.
 
-    const test_mod = b.addModule("zatex_svg_tests", .{
-        .root_source_file = b.path("src/zatex_svg.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    test_mod.addOptions("build_options", opts);
-    test_mod.addImport("zatex", zatex_dep.module("zatex"));
-    test_mod.addImport("otmath", zatex_dep.module("otmath"));
-    test_mod.addImport("fontstack", zatex_dep.module("fontstack"));
-    test_mod.addImport("cff", zatex_dep.module("cff"));
-
-    const mod_tests = b.addTest(.{ .root_module = test_mod });
+    const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    const exe_tests = b.addTest(.{ .root_module = exe_mod });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
 }

@@ -218,7 +218,6 @@ const operators_base = [_]Entry{
     .{ .name = "uplus", .sym = S(0x228E, .Bin) },
     .{ .name = "sqcap", .sym = S(0x2293, .Bin) },
     .{ .name = "sqcup", .sym = S(0x2294, .Bin) },
-    .{ .name = "cdot", .sym = S(0x22C5, .Bin) },
     .{ .name = "centerdot", .sym = S(0x22C5, .Bin) },
     .{ .name = "land", .sym = S(0x2227, .Bin) },
     .{ .name = "lor", .sym = S(0x2228, .Bin) },
@@ -334,9 +333,7 @@ const operators_base = [_]Entry{
     .{ .name = "daleth", .sym = S(0x2138, .Ord) },
     .{ .name = "hbar", .sym = S(0x210F, .Ord) },
     .{ .name = "hslash", .sym = S(0x210F, .Ord) },
-    // Dotless i/j, both spellings (KaTeX accepts `\imath` too).
-    .{ .name = "imath", .sym = S(0x0131, .Ord) },
-    .{ .name = "jmath", .sym = S(0x0237, .Ord) },
+    // Dotless i/j.
     .{ .name = "imath", .sym = S(0x0131, .Ord) },
     .{ .name = "jmath", .sym = S(0x0237, .Ord) },
     .{ .name = "ell", .sym = S(0x2113, .Ord) },
@@ -750,15 +747,38 @@ pub fn asciiClass(cp: u21) ?AtomClass {
 /// (callers report KaTeX-parity `Invalid`).
 const operators = operators_base ++ operators_full;
 
+/// Every named symbol, in canonical declaration order (for coverage probes,
+/// documentation sweeps, and `commandFor` first-match canonicalization).
+pub const all_symbols = greek_lower ++ greek_upper ++ operators;
+
 pub fn lookup(name: []const u8) ?Sym {
-    // `all_symbols` is exactly greek_lower ++ greek_upper ++ operators, so one
-    // scan preserves first-match order over the same data (no extra copies).
-    for (all_symbols) |e| if (eq(e.name, name)) return e.sym;
-    return null;
+    const idx = binarySearch(PackedSym, &sorted_symbols, name) orelse return null;
+    return sorted_symbols[idx].toSym();
 }
 
-/// Every named symbol, for coverage probes and documentation sweeps.
-pub const all_symbols = greek_lower ++ greek_upper ++ operators;
+const textord_names_src = [_][]const u8{
+    "Box",               "Delta",        "Diamond",      "Finv",
+    "Game",              "Gamma",        "Im",           "Lambda",
+    "Omega",             "P",            "Phi",          "Pi",
+    "Psi",               "Re",           "S",            "Sigma",
+    "Theta",             "Upsilon",      "Vert",         "Xi",
+    "aleph",             "angle",        "backprime",    "backslash",
+    "beth",              "bigstar",      "blacklozenge", "blacksquare",
+    "blacktriangle",     "blacktriangledown", "bot",     "checkmark",
+    "circledR",          "circledS",     "clubsuit",     "complement",
+    "dag",               "daleth",       "ddag",         "degree",
+    "diagdown",          "diagup",       "diamondsuit",  "digamma",
+    "ell",               "emptyset",     "eth",          "exists",
+    "flat",              "forall",       "gimel",        "hbar",
+    "heartsuit",         "hslash",       "infty",        "lnot",
+    "lozenge",           "maltese",      "mathsterling", "measuredangle",
+    "mho",               "nabla",        "natural",      "neg",
+    "nexists",           "partial",      "pounds",       "prime",
+    "sharp",             "spadesuit",    "sphericalangle", "square",
+    "surd",              "top",          "triangle",     "triangledown",
+    "varkappa",          "varnothing",   "vert",         "wp",
+    "yen",
+};
 
 /// KaTeX math-mode textords (issue #109, pinned 0.18.7
 /// `symbols.ts`): symbol-table names whose ParseNodes are `textord`,
@@ -768,30 +788,7 @@ pub const all_symbols = greek_lower ++ greek_upper ++ operators;
 /// in the issue — every supported name below, every other KaTeX
 /// textord rejected or accent-pathed.
 pub fn isTextord(name: []const u8) bool {
-    for ([_][]const u8{
-        "Box",          "Delta",        "Diamond",      "Finv",
-        "Game",         "Gamma",        "Im",           "Lambda",
-        "Omega",        "P",            "Phi",          "Pi",
-        "Psi",          "Re",           "S",            "Sigma",
-        "Theta",        "Upsilon",      "Vert",         "Xi",
-        "aleph",        "angle",        "backprime",    "backslash",
-        "beth",         "bigstar",      "blacklozenge", "blacksquare",
-        "blacktriangle", "blacktriangledown", "bot",    "checkmark",
-        "circledR",     "circledS",     "clubsuit",     "complement",
-        "dag",          "daleth",       "ddag",         "degree",
-        "diagdown",     "diagup",       "diamondsuit",  "digamma",
-        "ell",          "emptyset",     "eth",          "exists",
-        "flat",         "forall",       "gimel",        "hbar",
-        "heartsuit",    "hslash",       "infty",        "lnot",
-        "lozenge",      "maltese",      "mathsterling", "measuredangle",
-        "mho",          "nabla",        "natural",      "neg",
-        "nexists",      "partial",      "pounds",       "prime",
-        "sharp",        "spadesuit",    "sphericalangle", "square",
-        "surd",         "top",          "triangle",     "triangledown",
-        "varkappa",     "varnothing",   "vert",         "wp",
-        "yen",
-    }) |n| if (eq(n, name)) return true;
-    return false;
+    return binarySearch(PackedName, &textord_names, name) != null;
 }
 
 /// Literal codepoints that are KaTeX math-mode textords (issue #109):
@@ -821,7 +818,7 @@ const TextCmd = struct {
     name: []const u8,
     cp: u21,
 };
-const text_cmds = [_]TextCmd{
+const text_cmds_src = [_]TextCmd{
     .{ .name = "i", .cp = 0x0131 },
     .{ .name = "j", .cp = 0x0237 },
     .{ .name = "o", .cp = 0x00F8 },
@@ -865,8 +862,8 @@ const text_cmds = [_]TextCmd{
 /// Look up a text-mode command. Returns null for math-only names
 /// (callers report KaTeX-parity `Invalid`).
 pub fn lookupText(name: []const u8) ?u21 {
-    for (text_cmds) |e| if (eq(e.name, name)) return e.cp;
-    return null;
+    const idx = binarySearch(PackedTextCmd, &text_cmds, name) orelse return null;
+    return text_cmds[idx].cp;
 }
 
 // Text-mode commands that take an argument (they cannot live in the
@@ -882,6 +879,219 @@ fn eq(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (x != y) return false;
     return true;
+}
+
+const Order = enum { lt, eq, gt };
+
+fn orderStr(a: []const u8, b: []const u8) Order {
+    const n = @min(a.len, b.len);
+    for (a[0..n], b[0..n]) |x, y| {
+        if (x < y) return .lt;
+        if (x > y) return .gt;
+    }
+    if (a.len < b.len) return .lt;
+    if (a.len > b.len) return .gt;
+    return .eq;
+}
+
+fn entryName(comptime T: type, item: T) []const u8 {
+    return if (T == []const u8) item else item.name;
+}
+
+fn siftDown(comptime T: type, arr: []T, start: usize, end: usize) void {
+    var root = start;
+    while (root * 2 + 1 < end) {
+        var child = root * 2 + 1;
+        if (child + 1 < end and orderStr(entryName(T, arr[child]), entryName(T, arr[child + 1])) == .lt) {
+            child += 1;
+        }
+        if (orderStr(entryName(T, arr[root]), entryName(T, arr[child])) == .lt) {
+            const tmp = arr[root];
+            arr[root] = arr[child];
+            arr[child] = tmp;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+fn comptimeSort(comptime T: type, comptime src: anytype) [src.len]T {
+    @setEvalBranchQuota(1_000_000);
+    var arr: [src.len]T = src;
+    const n = arr.len;
+    if (n > 1) {
+        var i: usize = n / 2;
+        while (i > 0) {
+            i -= 1;
+            siftDown(T, &arr, i, n);
+        }
+        var end: usize = n;
+        while (end > 1) {
+            end -= 1;
+            const tmp = arr[0];
+            arr[0] = arr[end];
+            arr[end] = tmp;
+            siftDown(T, &arr, 0, end);
+        }
+    }
+    for (1..n) |k| {
+        const prev = entryName(T, arr[k - 1]);
+        const curr = entryName(T, arr[k]);
+        if (orderStr(prev, curr) != .lt) {
+            @compileError("duplicate or unsorted key: " ++ curr);
+        }
+    }
+    return arr;
+}
+
+const PackedSym = struct {
+    cp: u21,
+    off: u16,
+    len: u8,
+    flags: packed struct(u8) {
+        class: u3,
+        large_op: bool,
+        func: bool,
+        limits_default: bool,
+        _pad: u2 = 0,
+    },
+
+    fn toSym(self: PackedSym) Sym {
+        return .{
+            .cp = self.cp,
+            .class = @enumFromInt(self.flags.class),
+            .large_op = self.flags.large_op,
+            .func = self.flags.func,
+            .limits_default = self.flags.limits_default,
+        };
+    }
+};
+
+const PackedDelim = struct {
+    cp: u21,
+    off: u16,
+    len: u8,
+    cls: AtomClass,
+};
+
+const PackedTextCmd = struct {
+    cp: u21,
+    off: u16,
+    len: u8,
+};
+
+const PackedName = struct {
+    off: u16,
+    len: u8,
+};
+
+const PackedAccent = struct {
+    cp: u21,
+    off: u16,
+    len: u8,
+    wide: bool,
+};
+
+fn appendName(buf: []u8, pos: *usize, name: []const u8) PackedName {
+    const off: u16 = @intCast(pos.*);
+    const len: u8 = @intCast(name.len);
+    @memcpy(buf[pos.* .. pos.* + name.len], name);
+    pos.* += name.len;
+    return .{ .off = off, .len = len };
+}
+
+const packed_tables = blk: {
+    @setEvalBranchQuota(2_000_000);
+    const s_syms = comptimeSort(Entry, all_symbols);
+    const s_delims = comptimeSort(DelimEntry, delims);
+    const s_tcmds = comptimeSort(TextCmd, text_cmds_src);
+    const s_tords = comptimeSort([]const u8, textord_names_src);
+    const s_accs = comptimeSort(AccentEntry, accents);
+
+    var total: usize = 0;
+    for (s_syms) |e| total += e.name.len;
+    for (s_delims) |e| total += e.name.len;
+    for (s_tcmds) |e| total += e.name.len;
+    for (s_tords) |n| total += n.len;
+    for (s_accs) |e| total += e.name.len;
+
+    var buf: [total]u8 = undefined;
+    var pos: usize = 0;
+
+    var syms: [s_syms.len]PackedSym = undefined;
+    for (s_syms, 0..) |e, i| {
+        const span = appendName(&buf, &pos, e.name);
+        syms[i] = .{
+            .cp = e.sym.cp,
+            .off = span.off,
+            .len = span.len,
+            .flags = .{
+                .class = @intFromEnum(e.sym.class),
+                .large_op = e.sym.large_op,
+                .func = e.sym.func,
+                .limits_default = e.sym.limits_default,
+            },
+        };
+    }
+
+    var dlms: [s_delims.len]PackedDelim = undefined;
+    for (s_delims, 0..) |e, i| {
+        const span = appendName(&buf, &pos, e.name);
+        dlms[i] = .{ .cp = e.cp, .off = span.off, .len = span.len, .cls = e.cls };
+    }
+
+    var tcmds: [s_tcmds.len]PackedTextCmd = undefined;
+    for (s_tcmds, 0..) |e, i| {
+        const span = appendName(&buf, &pos, e.name);
+        tcmds[i] = .{ .cp = e.cp, .off = span.off, .len = span.len };
+    }
+
+    var tords: [s_tords.len]PackedName = undefined;
+    for (s_tords, 0..) |n, i| {
+        tords[i] = appendName(&buf, &pos, n);
+    }
+
+    var accs: [s_accs.len]PackedAccent = undefined;
+    for (s_accs, 0..) |e, i| {
+        const span = appendName(&buf, &pos, e.name);
+        accs[i] = .{ .cp = e.cp, .off = span.off, .len = span.len, .wide = e.wide };
+    }
+
+    break :blk .{
+        .blob = buf,
+        .symbols = syms,
+        .delims = dlms,
+        .text_cmds = tcmds,
+        .textords = tords,
+        .accents = accs,
+    };
+};
+
+const name_blob = packed_tables.blob;
+const sorted_symbols = packed_tables.symbols;
+const sorted_delims = packed_tables.delims;
+const text_cmds = packed_tables.text_cmds;
+const textord_names = packed_tables.textords;
+const sorted_accents = packed_tables.accents;
+
+fn blobName(off: u16, len: u8) []const u8 {
+    return name_blob[off .. @as(usize, off) + len];
+}
+
+fn binarySearch(comptime T: type, table: []const T, name: []const u8) ?usize {
+    var lo: usize = 0;
+    var hi: usize = table.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const e = table[mid];
+        switch (orderStr(blobName(e.off, e.len), name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return mid,
+        }
+    }
+    return null;
 }
 
 /// Glue between two adjacent atoms, in 1/1000-em units at size 1000.
@@ -1049,8 +1259,9 @@ pub fn accentFor(cp: u21, wide: bool) ?[]const u8 {
 }
 
 pub fn lookupDelim(name: []const u8) ?DelimEntry {
-    for (delims) |d| if (eq(d.name, name)) return d;
-    return null;
+    const idx = binarySearch(PackedDelim, &sorted_delims, name) orelse return null;
+    const d = sorted_delims[idx];
+    return .{ .name = blobName(d.off, d.len), .cp = d.cp, .cls = d.cls };
 }
 
 /// Math accents: name → accent glyph. Always spacing forms, never
@@ -1286,8 +1497,9 @@ const math_text_accents = [_]MathTextAccent{
 pub const all_math_text_accents = math_text_accents;
 
 pub fn lookupAccent(name: []const u8) ?Accent {
-    for (accents) |a| if (eq(a.name, name)) return .{ .cp = a.cp, .wide = a.wide };
-    return null;
+    const idx = binarySearch(PackedAccent, &sorted_accents, name) orelse return null;
+    const a = sorted_accents[idx];
+    return .{ .cp = a.cp, .wide = a.wide };
 }
 
 /// Fixed-size delimiter steps for the `\bigl` family: style index →
@@ -1492,4 +1704,68 @@ test "rel pairs match pinned KaTeX adjacency" {
     try std.testing.expectEqual(@as(u16, 278), glueBetween(.Rel, .Open));
     try std.testing.expectEqual(@as(u16, 278), glueBetween(.Close, .Rel));
     try std.testing.expectEqual(@as(u16, 278), glueBetween(.Punct, .Rel));
+}
+
+test "lookup tables are strictly sorted with no duplicates and match linear scan" {
+    const std = @import("std");
+
+    // Verify strict ascending order (which also proves no duplicate keys).
+    for (1..sorted_symbols.len) |i| {
+        try std.testing.expect(orderStr(
+            blobName(sorted_symbols[i - 1].off, sorted_symbols[i - 1].len),
+            blobName(sorted_symbols[i].off, sorted_symbols[i].len),
+        ) == .lt);
+    }
+    for (1..sorted_delims.len) |i| {
+        try std.testing.expect(orderStr(
+            blobName(sorted_delims[i - 1].off, sorted_delims[i - 1].len),
+            blobName(sorted_delims[i].off, sorted_delims[i].len),
+        ) == .lt);
+    }
+    for (1..text_cmds.len) |i| {
+        try std.testing.expect(orderStr(
+            blobName(text_cmds[i - 1].off, text_cmds[i - 1].len),
+            blobName(text_cmds[i].off, text_cmds[i].len),
+        ) == .lt);
+    }
+    for (1..textord_names.len) |i| {
+        try std.testing.expect(orderStr(
+            blobName(textord_names[i - 1].off, textord_names[i - 1].len),
+            blobName(textord_names[i].off, textord_names[i].len),
+        ) == .lt);
+    }
+    for (1..sorted_accents.len) |i| {
+        try std.testing.expect(orderStr(
+            blobName(sorted_accents[i - 1].off, sorted_accents[i - 1].len),
+            blobName(sorted_accents[i].off, sorted_accents[i].len),
+        ) == .lt);
+    }
+
+    // Verify exact parity between binary search and every entry in source tables.
+    try std.testing.expectEqual(all_symbols.len, sorted_symbols.len);
+    for (all_symbols) |e| {
+        try std.testing.expectEqual(e.sym, lookup(e.name).?);
+    }
+    try std.testing.expectEqual(all_delims.len, sorted_delims.len);
+    for (all_delims) |d| {
+        const got = lookupDelim(d.name).?;
+        try std.testing.expectEqualStrings(d.name, got.name);
+        try std.testing.expectEqual(d.cp, got.cp);
+        try std.testing.expectEqual(d.cls, got.cls);
+    }
+    for (text_cmds_src) |tc| {
+        try std.testing.expectEqual(tc.cp, lookupText(tc.name).?);
+    }
+    for (textord_names_src) |name| {
+        try std.testing.expect(isTextord(name));
+    }
+    try std.testing.expect(!isTextord(""));
+    try std.testing.expect(!isTextord("alpha"));
+    try std.testing.expect(!isTextord("zzzz"));
+    try std.testing.expectEqual(all_accents.len, sorted_accents.len);
+    for (all_accents) |a| {
+        const got = lookupAccent(a.name).?;
+        try std.testing.expectEqual(a.cp, got.cp);
+        try std.testing.expectEqual(a.wide, got.wide);
+    }
 }

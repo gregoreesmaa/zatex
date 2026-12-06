@@ -70,6 +70,7 @@ pub const Stack = struct {
     faces: [max_faces]Face = undefined,
     nfaces: usize = 0,
     total_glyphs: u32 = 0,
+    role_idx: [@typeInfo(Role).@"enum".fields.len]?u8 = .{null} ** @typeInfo(Role).@"enum".fields.len,
     /// Test knobs (refhost parity): `no_italic` zeroes italic
     /// corrections; `kern_caps` answers every kern query canned;
     /// `extents_mul` scales the constant 700/250 extents.
@@ -88,15 +89,14 @@ pub const Stack = struct {
             .font = font,
             .base = self.total_glyphs,
         };
+        const ri = @intFromEnum(role);
+        if (self.role_idx[ri] == null) self.role_idx[ri] = @intCast(self.nfaces);
         self.nfaces += 1;
         self.total_glyphs += n;
     }
 
     fn faceIndex(self: *const Stack, role: Role) ?usize {
-        for (self.faces[0..self.nfaces], 0..) |f, i| {
-            if (f.role == role) return i;
-        }
-        return null;
+        return if (self.role_idx[@intFromEnum(role)]) |i| i else null;
     }
 
     /// Ordered face roles per provider font id (`contract.FontId`
@@ -160,6 +160,12 @@ pub const Stack = struct {
     /// Invert a unified gid to its face (backends drawing per-face
     /// files). Returns null for out-of-range ids.
     pub fn faceOf(self: *const Stack, unified: u16) ?FaceRef {
+        if (self.nfaces == 1) {
+            if (unified < self.faces[0].font.num_glyphs) {
+                return .{ .index = 0, .gid = unified };
+            }
+            return null;
+        }
         const u: u32 = unified;
         for (self.faces[0..self.nfaces], 0..) |f, i| {
             const n: u32 = f.font.num_glyphs;
@@ -179,7 +185,7 @@ pub const Stack = struct {
     /// the constant 700/250 extents. Owners needing their own extents
     /// (backend ink boxes) build the struct by hand from the `*For`
     /// methods below with their own ctx.
-    pub fn provider(self: *Stack) contract.MetricsProvider {
+    pub fn provider(self: *const Stack) contract.MetricsProvider {
         return .{
             .ctx = @ptrCast(self),
             .glyphId = gid,
@@ -298,7 +304,12 @@ pub const Stack = struct {
             .bottom_right => .bottom_right,
             .bottom_left => .bottom_left,
         };
-        const v = otmath.kernCorrection(f.font, r.gid, height, oc) catch 0;
+        const fh: i32 = @intCast(std.math.clamp(
+            @divTrunc(@as(i64, height) * f.font.upm, 1000),
+            @as(i64, std.math.minInt(i32)),
+            @as(i64, std.math.maxInt(i32)),
+        ));
+        const v = otmath.kernCorrection(f.font, r.gid, fh, oc) catch 0;
         return scale1000(f, v);
     }
 
@@ -318,18 +329,11 @@ pub const Stack = struct {
     /// whose outlines the reader cannot bound (seac composites,
     /// CID-keyed or exotic charstrings) report the degenerate box,
     /// which the core ignores exactly (v3 behavior, never a wrong
-    /// box). Units scale exactly like advances (all fixtures are
-    /// 1000 upm).
+    /// box). `otmath.glyphBounds` already returns 1000-em units.
     pub fn inkFor(self: *const Stack, unified: u16) [4]i32 {
         const r = self.faceOf(unified) orelse return .{ 0, 0, 0, 0 };
         const f = &self.faces[r.index];
-        const b = otmath.glyphBounds(f.font, r.gid) catch return .{ 0, 0, 0, 0 };
-        return .{
-            scale1000(f, b[0]),
-            scale1000(f, b[1]),
-            scale1000(f, b[2]),
-            scale1000(f, b[3]),
-        };
+        return otmath.glyphBounds(f.font, r.gid) catch return .{ 0, 0, 0, 0 };
     }
 
     fn ink(ctx: *const anyopaque, font_id: u16, glyph: u16) [4]i32 {
@@ -565,4 +569,168 @@ test "unified gids round-trip and variants stay in-face" {
     const grown = ts.stack.variantFor(paren, 5000);
     try std.testing.expectEqual(@as(usize, 0), (ts.stack.faceOf(grown) orelse return error.TestUnexpectedResult).index);
     try std.testing.expect(grown != paren);
+}
+
+test "non-1000 UPM inkFor avoids double-scaling and kernFor scales height" {
+    // Minimal 2048-UPM TrueType + MATH MathKern font:
+    // - gid 1 ('x') has glyf bbox [100, -512, 1024, 1536] -> 1000-em [48, -250, 500, 750].
+    // - TR kern for gid 1 has height threshold 400 (font units = ~195 in 1000-em)
+    //   and kern values [204, 409] (font units -> [99, 199] in 1000-em).
+    var buf: [512]u8 = .{0} ** 512;
+    var pos: usize = 0;
+    const W = struct {
+        fn w16(b: *[512]u8, p: *usize, v: u16) void {
+            b[p.*] = @intCast(v >> 8);
+            b[p.* + 1] = @intCast(v & 0xFF);
+            p.* += 2;
+        }
+        fn w32(b: *[512]u8, p: *usize, v: u32) void {
+            w16(b, p, @intCast(v >> 16));
+            w16(b, p, @intCast(v & 0xFFFF));
+        }
+        fn patch16(b: *[512]u8, at: usize, v: usize) void {
+            b[at] = @intCast(v >> 8);
+            b[at + 1] = @intCast(v & 0xFF);
+        }
+    };
+    W.w32(&buf, &pos, 0x00010000);
+    W.w16(&buf, &pos, 8);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    const dir_at = pos;
+    const tags = [_]u32{
+        0x68656164, // head
+        0x6D617870, // maxp
+        0x636D6170, // cmap
+        0x686D7478, // hmtx
+        0x68686561, // hhea
+        0x4D415448, // MATH
+        0x6C6F6361, // loca
+        0x676C7966, // glyf
+    };
+    for (tags) |t| {
+        W.w32(&buf, &pos, t);
+        W.w32(&buf, &pos, 0);
+        W.w32(&buf, &pos, 0);
+        W.w32(&buf, &pos, 0);
+    }
+    var starts: [8]usize = .{0} ** 8;
+    var lens: [8]usize = .{0} ** 8;
+    // head: upm=2048 at +18, indexToLocFormat=0 at +50.
+    starts[0] = pos;
+    for (0..9) |_| W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 2048);
+    for (0..17) |_| W.w16(&buf, &pos, 0);
+    lens[0] = pos - starts[0];
+    // maxp: 2 glyphs.
+    starts[1] = pos;
+    W.w32(&buf, &pos, 0);
+    W.w16(&buf, &pos, 2);
+    lens[1] = pos - starts[1];
+    // cmap: (3,10) -> format12 ['x'..'x'] -> gid 1.
+    starts[2] = pos;
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 1);
+    W.w16(&buf, &pos, 3);
+    W.w16(&buf, &pos, 10);
+    W.w32(&buf, &pos, 12);
+    W.w16(&buf, &pos, 12);
+    W.w16(&buf, &pos, 0);
+    W.w32(&buf, &pos, 28);
+    W.w32(&buf, &pos, 0);
+    W.w32(&buf, &pos, 1);
+    W.w32(&buf, &pos, 'x');
+    W.w32(&buf, &pos, 'x');
+    W.w32(&buf, &pos, 1);
+    lens[2] = pos - starts[2];
+    // hmtx: 2 metrics.
+    starts[3] = pos;
+    W.w16(&buf, &pos, 1024);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 1024);
+    W.w16(&buf, &pos, 0);
+    lens[3] = pos - starts[3];
+    // hhea: 2 hmetrics.
+    starts[4] = pos;
+    for (0..17) |_| W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 2);
+    lens[4] = pos - starts[4];
+    // MATH: MathKern for gid 1 TR height [400] -> kerns [204, 409].
+    starts[5] = pos;
+    const math_at = pos;
+    W.w32(&buf, &pos, 0x00010000);
+    W.w16(&buf, &pos, 4); // const dummy (non-zero)
+    W.w16(&buf, &pos, 10); // glyphinfo at math+10
+    W.w16(&buf, &pos, 4); // variants dummy (non-zero)
+    // glyphinfo at math+10
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    const kern_rel_at = pos;
+    W.w16(&buf, &pos, 0);
+    // MathKernInfo
+    const ki = pos;
+    const cov_rel_at = pos;
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 1);
+    const tr_rel_at = pos;
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    const cov = pos;
+    W.w16(&buf, &pos, 1);
+    W.w16(&buf, &pos, 1);
+    W.w16(&buf, &pos, 1); // gid 1
+    const tr = pos;
+    W.w16(&buf, &pos, 1); // 1 height
+    W.w16(&buf, &pos, 400);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 204);
+    W.w16(&buf, &pos, 409);
+    W.patch16(&buf, kern_rel_at, ki - (math_at + 10));
+    W.patch16(&buf, cov_rel_at, cov - ki);
+    W.patch16(&buf, tr_rel_at, tr - ki);
+    lens[5] = pos - starts[5];
+    // loca (short): gid 0 empty [0, 0], gid 1 [0, 12]
+    starts[6] = pos;
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 0);
+    W.w16(&buf, &pos, 6);
+    lens[6] = pos - starts[6];
+    // glyf: gid 1 bbox [100, -512, 1024, 1536]
+    starts[7] = pos;
+    W.w16(&buf, &pos, 1);
+    W.w16(&buf, &pos, @bitCast(@as(i16, 100)));
+    W.w16(&buf, &pos, @bitCast(@as(i16, -512)));
+    W.w16(&buf, &pos, @bitCast(@as(i16, 1024)));
+    W.w16(&buf, &pos, @bitCast(@as(i16, 1536)));
+    W.w16(&buf, &pos, 0);
+    lens[7] = pos - starts[7];
+    for (0..8) |k| {
+        const at = dir_at + k * 16 + 8;
+        buf[at] = @intCast(starts[k] >> 24);
+        buf[at + 1] = @intCast((starts[k] >> 16) & 0xFF);
+        buf[at + 2] = @intCast((starts[k] >> 8) & 0xFF);
+        buf[at + 3] = @intCast(starts[k] & 0xFF);
+        const ln = dir_at + k * 16 + 12;
+        buf[ln] = @intCast(lens[k] >> 24);
+        buf[ln + 1] = @intCast((lens[k] >> 16) & 0xFF);
+        buf[ln + 2] = @intCast((lens[k] >> 8) & 0xFF);
+        buf[ln + 3] = @intCast(lens[k] & 0xFF);
+    }
+
+    var stack = Stack{};
+    try stack.addFile(.lm, buf[0..pos]);
+    const cstack: *const Stack = &stack;
+    const prov = cstack.provider();
+    const g = prov.glyphId(prov.ctx, 0, 'x');
+    try std.testing.expectEqual(@as(u16, 1), g);
+    // inkFor must NOT double-scale (1000/2048 once, not twice).
+    try std.testing.expectEqual([4]i32{ 48, -250, 500, 750 }, prov.inkBounds.?(prov.ctx, 0, g));
+    // kernFor scales height from 1000-em to 2048 UPM before lookup:
+    // 150 -> 307 <= 400 -> 204 -> 99; 250 -> 512 > 400 -> 409 -> 199.
+    try std.testing.expectEqual(@as(i32, 99), prov.kernCorrection.?(prov.ctx, 0, g, 150, .top_right));
+    try std.testing.expectEqual(@as(i32, 199), prov.kernCorrection.?(prov.ctx, 0, g, 250, .top_right));
 }

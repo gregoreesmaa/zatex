@@ -12,13 +12,32 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_WIN32) && defined(ZATEX_MATHML_SHARED)
+#  define ZATEX_MATHML_API __declspec(dllimport)
+#else
+#  define ZATEX_MATHML_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+// C ABI version word (currently 1).
+ZATEX_MATHML_API uint32_t zatex_mathml_abi_version(void);
+
 // MathML Core serialization. Returns bytes written, or -status.
-ptrdiff_t zatex_mathml_utf8(const char *src, size_t src_len, bool display_mode,
-                            char *out, size_t out_cap);
+ZATEX_MATHML_API ptrdiff_t zatex_mathml_utf8(const char *src, size_t src_len,
+                                             bool display_mode, char *out,
+                                             size_t out_cap);
+
+// Extended MathML Core serialization with optional sizing probe and
+// parse error offset reporting. Pass out == NULL or out_cap == 0 with
+// need_out != NULL to query required buffer capacity (-6 / no_space).
+ZATEX_MATHML_API ptrdiff_t zatex_mathml_utf8_ex(const char *src, size_t src_len,
+                                                bool display_mode, char *out,
+                                                size_t out_cap,
+                                                size_t *need_out,
+                                                size_t *err_offset_out);
 
 #ifdef __cplusplus
 }

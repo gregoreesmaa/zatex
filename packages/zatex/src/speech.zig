@@ -46,6 +46,7 @@ const symbols = zatex.symbols;
 const contract = zatex.contract;
 
 pub fn speak(source: []const u8, display: bool, out: []u8) contract.LayoutError![]u8 {
+    if (source.len > contract.max_input_len) return error.TooLong;
     var pc = parse.ParseCtx.init(source);
     const root = parse.parse(&pc, display) catch |e| return e;
     var w = Walker{ .ctx = &pc, .out = out };
@@ -101,8 +102,10 @@ const Walker = struct {
             .atom => |a| {
                 if (isLetterOrDigit(a.cp)) {
                     try self.wordCp(a.cp);
+                } else if (speakAtom(a.cp, a.class)) |w| {
+                    try self.word(w);
                 } else {
-                    try self.word(try speakAtom(a.cp, a.class));
+                    try self.wordCp(a.cp);
                 }
             },
             .group => |g| {
@@ -152,6 +155,9 @@ const Walker = struct {
                     try self.word("start index");
                     try self.node(s.index);
                     try self.word("end index");
+                    try self.word("of");
+                    try self.node(s.radicand);
+                    try self.word("end root");
                 }
             },
             .delim => |d| {
@@ -159,20 +165,20 @@ const Walker = struct {
                 // (`[` → `open bracket`, `]` → `close bracket`), no
                 // `left`/`right` prefix; `.` sides stay silent.
                 if (d.left != 0 and d.left != '.') {
-                    try self.word(try speakDelimOpen(d.left));
+                    if (speakDelimOpen(d.left)) |w| try self.word(w) else try self.wordCp(d.left);
                 }
                 try self.node(d.body);
                 if (d.right != 0 and d.right != '.') {
-                    try self.word(try speakDelimClose(d.right));
+                    if (speakDelimClose(d.right)) |w| try self.word(w) else try self.wordCp(d.right);
                 }
             },
-            .middle => |m| try self.word(try genericWord(m.cp)),
-            .big => |b| try self.word(try genericWord(b.cp)),
+            .middle => |m| if (genericWord(m.cp)) |w| try self.word(w) else try self.wordCp(m.cp),
+            .big => |b| if (genericWord(b.cp)) |w| try self.word(w) else try self.wordCp(b.cp),
             .accent => |a| {
                 // KaTeX `accent` a11y: `base, with, hat, on top`.
                 try self.node(a.nucleus);
                 try self.word("with");
-                try self.word(try speakAccent(a.cp));
+                if (speakAccent(a.cp)) |w| try self.word(w) else try self.wordCp(a.cp);
                 try self.word("on top");
             },
             .over => |o| try self.over(o),
@@ -191,20 +197,7 @@ const Walker = struct {
                 } else {
                     try self.word("start text");
                 }
-                const toks = parse.toksOf(self.ctx, t.toks);
-                for (toks) |tok| {
-                    if (tok.kind == .char) {
-                        // KaTeX `stringMap`: an interword space reads
-                        // `space`, every other char reads literally.
-                        if (tok.cp == ' ') {
-                            try self.word("space");
-                            continue;
-                        }
-                        var cbuf: [4]u8 = undefined;
-                        const m = std.unicode.utf8Encode(tok.cp, &cbuf) catch continue;
-                        try self.word(cbuf[0..m]);
-                    }
-                }
+                try self.speakCharTokens(parse.toksOf(self.ctx, t.toks), true);
                 if (t.fam == .bold) {
                     try self.word("end bold text");
                 } else {
@@ -234,16 +227,7 @@ const Walker = struct {
             },
             .mathchoice => |c| try self.node(c[0]),
             .varlim => |v| try self.node(v.body),
-            .opname => |o| {
-                const toks = parse.toksOf(self.ctx, o.toks);
-                for (toks) |tok| {
-                    if (tok.kind == .char) {
-                        var cbuf: [4]u8 = undefined;
-                        const m = std.unicode.utf8Encode(tok.cp, &cbuf) catch continue;
-                        try self.word(cbuf[0..m]);
-                    }
-                }
-            },
+            .opname => |o| try self.speakCharTokens(parse.toksOf(self.ctx, o.toks), false),
             // KaTeX a11y: computed kern (`.space`) stays silent, but
             // interword spacing (`.nbsp`: `\ `, `~`) reads `space`.
             .space => {},
@@ -257,16 +241,7 @@ const Walker = struct {
                 try self.node(c.body);
                 try self.specWord("end color ", c.spec);
             },
-            .colorbox => |c| {
-                const toks = parse.toksOf(self.ctx, c.body);
-                for (toks) |tok| {
-                    if (tok.kind == .char) {
-                        var cbuf: [4]u8 = undefined;
-                        const m = std.unicode.utf8Encode(tok.cp, &cbuf) catch continue;
-                        try self.word(cbuf[0..m]);
-                    }
-                }
-            },
+            .colorbox => |c| try self.speakCharTokens(parse.toksOf(self.ctx, c.body), true),
             .href => |h| try self.node(h.body),
             .htmlwrap => |b| try self.node(b),
             .tag => |tg| {
@@ -295,13 +270,11 @@ const Walker = struct {
             .raisebox => |r| try self.node(r.body),
             .rule => try self.word("rectangle"),
             .graphics => |g| {
-                // The author-supplied alt text speaks (chars as
+                // The author-supplied alt text speaks (grouped into
                 // words, like `.text`); an empty alt announces the
                 // image itself.
                 const before = self.pos;
-                for (parse.toksOf(self.ctx, g.alt)) |tok| {
-                    if (tok.kind == .char) try self.wordCp(tok.cp);
-                }
+                try self.speakCharTokens(parse.toksOf(self.ctx, g.alt), false);
                 if (self.pos == before) try self.word("image");
             },
             .op => |o| try self.op(o),
@@ -314,7 +287,7 @@ const Walker = struct {
         if (s.base != parse.NONE) {
             const b = parse.nodeAt(self.ctx, s.base);
             if (b == .op and b.op.large and s.sup != parse.NONE and s.sub != parse.NONE) {
-                try self.word(try speakLargeOp(b.op.cp));
+                if (speakLargeOp(b.op.cp)) |w| try self.word(w) else try self.wordCp(b.op.cp);
                 try self.word("from");
                 try self.node(s.sub);
                 try self.word("to");
@@ -419,7 +392,40 @@ const Walker = struct {
             try self.word(opWord(o.text) orelse o.text);
             return;
         }
-        try self.word(try speakLargeOp(o.cp));
+        if (speakLargeOp(o.cp)) |w| try self.word(w) else try self.wordCp(o.cp);
+    }
+
+    /// Group contiguous non-space `.char` tokens into whole words.
+    fn speakCharTokens(self: *Walker, toks: []const parse.Tok, emit_space: bool) contract.LayoutError!void {
+        var in_word = false;
+        var all_digits = true;
+        for (toks) |tok| {
+            if (tok.kind != .char) {
+                if (in_word) {
+                    self.last_digit = all_digits;
+                    in_word = false;
+                }
+                continue;
+            }
+            if (tok.cp == ' ') {
+                if (in_word) {
+                    self.last_digit = all_digits;
+                    in_word = false;
+                }
+                if (emit_space) try self.word("space");
+                continue;
+            }
+            var cbuf: [4]u8 = undefined;
+            const m = std.unicode.utf8Encode(tok.cp, &cbuf) catch continue;
+            if (!in_word) {
+                try self.sep();
+                in_word = true;
+                all_digits = true;
+            }
+            if (tok.cp < '0' or tok.cp > '9') all_digits = false;
+            try self.put(cbuf[0..m]);
+        }
+        if (in_word) self.last_digit = all_digits;
     }
 
     /// KaTeX `powerMap` short for a superscript subtree, if it is one
@@ -499,7 +505,7 @@ fn allDigits(s: []const u8) bool {
 /// the `stringMap` row (`genericWord`). A Bin/Rel row that misses
 /// falls through to the generic row, so e.g. a Rel `\uparrow` still
 /// reads `up arrow`; only a total miss is `Unsupported`.
-fn speakAtom(cp: u21, class: symbols.AtomClass) contract.LayoutError![]const u8 {
+fn speakAtom(cp: u21, class: symbols.AtomClass) ?[]const u8 {
     switch (class) {
         .Bin => if (binWord(cp)) |w| return w,
         .Rel => if (relWord(cp)) |w| return w,
@@ -524,6 +530,7 @@ fn binWord(cp: u21) ?[]const u8 {
         0x2212 => "minus",
         0x2217 => "times",
         0x00B1 => "plus minus",
+        0x2213 => "minus plus",
         0x22C5 => "dot",
         '*' => "times",
         '/' => "divided by",
@@ -531,6 +538,13 @@ fn binWord(cp: u21) ?[]const u8 {
         0x00F7 => "divided by",
         0x2218 => "circle",
         0x2219 => "bullet",
+        0x222A => "union",
+        0x2229 => "intersection",
+        0x2216 => "set minus",
+        0x2227 => "and",
+        0x2228 => "or",
+        0x2295 => "circled plus",
+        0x2297 => "circled times",
         else => null,
     };
 }
@@ -547,6 +561,22 @@ fn relWord(cp: u21) ?[]const u8 {
         '<' => "is less than",
         0x2190, 0x21D0 => "left arrow",
         0x2192, 0x21D2 => "right arrow",
+        0x2194 => "left right arrow",
+        0x21D4 => "if and only if",
+        0x21A6 => "maps to",
+        0x2208 => "is an element of",
+        0x2209 => "is not an element of",
+        0x220B => "contains as member",
+        0x2282 => "is a subset of",
+        0x2283 => "is a superset of",
+        0x2286 => "is a subset of or equal to",
+        0x2287 => "is a superset of or equal to",
+        0x2261 => "is equivalent to",
+        0x223C => "tilde",
+        0x2243 => "is asymptotically equal to",
+        0x2245 => "is congruent to",
+        0x221D => "is proportional to",
+        0x22A5 => "is perpendicular to",
         ':' => "colon",
         else => null,
     };
@@ -554,9 +584,10 @@ fn relWord(cp: u21) ?[]const u8 {
 
 /// KaTeX `stringMap` by codepoint (issue #121's high-traffic set on
 /// top of the pre-existing rows): greeks, dots, degree, circle,
-/// angle, arrows, named functions are word-ops (see `opWord`),
-/// `percent`, `dollar sign`. Total miss is `Unsupported`.
-fn genericWord(cp: u21) contract.LayoutError![]const u8 {
+/// angle, arrows, quantifiers, set/logic relations, `percent`,
+/// `dollar sign`. Returns `null` when unmapped (callers fall back
+/// gracefully to the UTF-8 character).
+fn genericWord(cp: u21) ?[]const u8 {
     switch (cp) {
         '+' => return "plus",
         '-' => return "minus",
@@ -573,6 +604,8 @@ fn genericWord(cp: u21) contract.LayoutError![]const u8 {
         ')' => return "right parenthesis",
         '[' => return "open bracket",
         ']' => return "close bracket",
+        '{' => return "open brace",
+        '}' => return "close brace",
         ',' => return "comma",
         '.' => return "point",
         '!' => return "exclamation",
@@ -591,16 +624,38 @@ fn genericWord(cp: u21) contract.LayoutError![]const u8 {
         .{ .cp = 0x03B1, .name = "alpha" },
         .{ .cp = 0x03B2, .name = "beta" },
         .{ .cp = 0x03B3, .name = "gamma" },
-        .{ .cp = 0x03C9, .name = "omega" },
-        .{ .cp = 0x03B8, .name = "theta" },
-        .{ .cp = 0x03BB, .name = "lambda" },
+        .{ .cp = 0x0393, .name = "gamma" },
         .{ .cp = 0x03B4, .name = "delta" },
         .{ .cp = 0x0394, .name = "delta" },
-        .{ .cp = 0x03C1, .name = "rho" },
-        .{ .cp = 0x03C4, .name = "tau" },
-        .{ .cp = 0x03C0, .name = "pi" },
-        .{ .cp = 0x03C3, .name = "sigma" },
+        .{ .cp = 0x03B5, .name = "epsilon" },
+        .{ .cp = 0x03F5, .name = "epsilon" },
+        .{ .cp = 0x03B6, .name = "zeta" },
+        .{ .cp = 0x03B7, .name = "eta" },
+        .{ .cp = 0x03B8, .name = "theta" },
+        .{ .cp = 0x0398, .name = "theta" },
+        .{ .cp = 0x03D1, .name = "theta" },
+        .{ .cp = 0x03B9, .name = "iota" },
+        .{ .cp = 0x03BA, .name = "kappa" },
+        .{ .cp = 0x03BB, .name = "lambda" },
+        .{ .cp = 0x039B, .name = "lambda" },
         .{ .cp = 0x03BC, .name = "mu" },
+        .{ .cp = 0x03BD, .name = "nu" },
+        .{ .cp = 0x03BE, .name = "xi" },
+        .{ .cp = 0x039E, .name = "xi" },
+        .{ .cp = 0x03C0, .name = "pi" },
+        .{ .cp = 0x03A0, .name = "pi" },
+        .{ .cp = 0x03C1, .name = "rho" },
+        .{ .cp = 0x03C3, .name = "sigma" },
+        .{ .cp = 0x03A3, .name = "sigma" },
+        .{ .cp = 0x03C4, .name = "tau" },
+        .{ .cp = 0x03C6, .name = "phi" },
+        .{ .cp = 0x03D5, .name = "phi" },
+        .{ .cp = 0x03A6, .name = "phi" },
+        .{ .cp = 0x03C7, .name = "chi" },
+        .{ .cp = 0x03C8, .name = "psi" },
+        .{ .cp = 0x03A8, .name = "psi" },
+        .{ .cp = 0x03C9, .name = "omega" },
+        .{ .cp = 0x03A9, .name = "omega" },
         .{ .cp = 0x2113, .name = "ell" },
         .{ .cp = 0x2026, .name = "dots" },
         .{ .cp = 0x2218, .name = "circle" },
@@ -610,12 +665,40 @@ fn genericWord(cp: u21) contract.LayoutError![]const u8 {
         .{ .cp = 0x2192, .name = "right arrow" },
         .{ .cp = 0x2191, .name = "up arrow" },
         .{ .cp = 0x2193, .name = "down arrow" },
+        .{ .cp = 0x2194, .name = "left right arrow" },
         .{ .cp = 0x2195, .name = "up down arrow" },
         .{ .cp = 0x21D0, .name = "left arrow" },
         .{ .cp = 0x21D2, .name = "right arrow" },
         .{ .cp = 0x21D1, .name = "up arrow" },
         .{ .cp = 0x21D3, .name = "down arrow" },
+        .{ .cp = 0x21D4, .name = "if and only if" },
+        .{ .cp = 0x21A6, .name = "maps to" },
         .{ .cp = 0x221E, .name = "infinity" },
+        .{ .cp = 0x2200, .name = "for all" },
+        .{ .cp = 0x2203, .name = "there exists" },
+        .{ .cp = 0x2204, .name = "there does not exist" },
+        .{ .cp = 0x2205, .name = "empty set" },
+        .{ .cp = 0x2208, .name = "is an element of" },
+        .{ .cp = 0x2209, .name = "is not an element of" },
+        .{ .cp = 0x220B, .name = "contains as member" },
+        .{ .cp = 0x2282, .name = "is a subset of" },
+        .{ .cp = 0x2283, .name = "is a superset of" },
+        .{ .cp = 0x2286, .name = "is a subset of or equal to" },
+        .{ .cp = 0x2287, .name = "is a superset of or equal to" },
+        .{ .cp = 0x222A, .name = "union" },
+        .{ .cp = 0x2229, .name = "intersection" },
+        .{ .cp = 0x2216, .name = "set minus" },
+        .{ .cp = 0x2227, .name = "and" },
+        .{ .cp = 0x2228, .name = "or" },
+        .{ .cp = 0x00AC, .name = "not" },
+        .{ .cp = 0x2261, .name = "is equivalent to" },
+        .{ .cp = 0x223C, .name = "tilde" },
+        .{ .cp = 0x2243, .name = "is asymptotically equal to" },
+        .{ .cp = 0x2245, .name = "is congruent to" },
+        .{ .cp = 0x221D, .name = "is proportional to" },
+        .{ .cp = 0x22A5, .name = "is perpendicular to" },
+        .{ .cp = 0x2234, .name = "therefore" },
+        .{ .cp = 0x2235, .name = "because" },
         .{ .cp = 0x2264, .name = "is less than or equal to" },
         .{ .cp = 0x2265, .name = "is greater than or equal to" },
         .{ .cp = 0x2260, .name = "does not equal" },
@@ -624,18 +707,23 @@ fn genericWord(cp: u21) contract.LayoutError![]const u8 {
         .{ .cp = 0x00F7, .name = "divided by" },
         .{ .cp = 0x22C5, .name = "dot" },
         .{ .cp = 0x00B1, .name = "plus minus" },
+        .{ .cp = 0x2213, .name = "minus plus" },
+        .{ .cp = 0x2295, .name = "circled plus" },
+        .{ .cp = 0x2297, .name = "circled times" },
         .{ .cp = 0x2202, .name = "partial" },
         .{ .cp = 0x2207, .name = "nabla" },
         .{ .cp = 0x2223, .name = "divides" },
         .{ .cp = 0x27E8, .name = "open angle" },
         .{ .cp = 0x27E9, .name = "close angle" },
+        .{ .cp = 0x2308, .name = "open ceiling" },
+        .{ .cp = 0x2309, .name = "close ceiling" },
         .{ .cp = 0x230A, .name = "open floor" },
         .{ .cp = 0x230B, .name = "close floor" },
         .{ .cp = 0x2016, .name = "double vertical bar" },
         .{ .cp = 0x2032, .name = "prime" },
     };
     for (table) |row| if (row.cp == cp) return row.name;
-    return error.Unsupported;
+    return null;
 }
 
 /// KaTeX `stringMap` word for a named function (`\sin` → `sine`).
@@ -653,18 +741,18 @@ fn opWord(text: []const u8) ?[]const u8 {
 
 /// Open-position delimiter word (KaTeX `openMap`, then `stringMap`).
 /// `.` (empty side) has no word — callers skip it.
-fn speakDelimOpen(cp: u21) contract.LayoutError![]const u8 {
+fn speakDelimOpen(cp: u21) ?[]const u8 {
     if (cp == '|' or cp == 0x2223) return "open vertical bar";
     return genericWord(cp);
 }
 
 /// Close-position delimiter word (KaTeX `closeMap`, then `stringMap`).
-fn speakDelimClose(cp: u21) contract.LayoutError![]const u8 {
+fn speakDelimClose(cp: u21) ?[]const u8 {
     if (cp == '|' or cp == 0x2223) return "close vertical bar";
     return genericWord(cp);
 }
 
-fn speakAccent(cp: u21) contract.LayoutError![]const u8 {
+fn speakAccent(cp: u21) ?[]const u8 {
     const table = [_]struct { cp: u21, name: []const u8 }{
         .{ .cp = 0x005E, .name = "hat" },
         .{ .cp = 0x02C7, .name = "check" },
@@ -678,10 +766,10 @@ fn speakAccent(cp: u21) contract.LayoutError![]const u8 {
         .{ .cp = 0x00A8, .name = "double dot" },
     };
     for (table) |row| if (row.cp == cp) return row.name;
-    return error.Unsupported;
+    return null;
 }
 
-fn speakLargeOp(cp: u21) contract.LayoutError![]const u8 {
+fn speakLargeOp(cp: u21) ?[]const u8 {
     const table = [_]struct { cp: u21, name: []const u8 }{
         .{ .cp = 0x2211, .name = "sum" },
         .{ .cp = 0x220F, .name = "product" },
@@ -691,7 +779,7 @@ fn speakLargeOp(cp: u21) contract.LayoutError![]const u8 {
         .{ .cp = 0x22C2, .name = "intersection" },
     };
     for (table) |row| if (row.cp == cp) return row.name;
-    return error.Unsupported;
+    return null;
 }
 
 test "speech: fraction reads start/divided by/end (issue #124)" {
@@ -780,7 +868,7 @@ test "speech: roots name both ends (issue #124)" {
         try speak("\\sqrt[3]{x}", false, &out),
     );
     try std.testing.expectEqualStrings(
-        "root, start index, 4, end index",
+        "root, start index, 4, end index, of, x, end root",
         try speak("\\sqrt[4]{x}", false, &out),
     );
 }
@@ -802,10 +890,11 @@ test "speech: sums range from/to, colors name regions" {
     );
 }
 
-test "speech: unmapped symbols are Unsupported, not guessed" {
+test "speech: unmapped symbols fall back gracefully" {
     var out: [256]u8 = undefined;
-    // U+22C8 (Join) parses but has no speech name.
-    try std.testing.expectError(error.Unsupported, speak("\\Join", false, &out));
+    // U+22C8 (Join) parses without a dedicated speech name and falls
+    // back to emitting its UTF-8 glyph instead of failing the formula.
+    try std.testing.expectEqualStrings("\u{22C8}", try speak("\\Join", false, &out));
 }
 
 test "speech: accents read base, with, name, on top (issue #124)" {
@@ -902,12 +991,35 @@ test "speech: delimiters are open/close-sensitive (issue #124)" {
 test "speech: text, spacing, rule, phantom regions (issue #124)" {
     var out: [256]u8 = undefined;
     const cases = [_][2][]const u8{
-        .{ "\\text{hi}", "start text, h, i, end text" },
-        .{ "\\textbf{hi}", "start bold text, h, i, end bold text" },
+        .{ "\\text{hi}", "start text, hi, end text" },
+        .{ "\\textbf{hi}", "start bold text, hi, end bold text" },
+        .{ "\\operatorname{sgn}", "sgn" },
+        .{ "\\includegraphics[alt=plot]{a}", "plot" },
         .{ "a~b", "a, space, b" },
         .{ "a\\,b", "a, b" },
         .{ "\\rule{1em}{1em}", "rectangle" },
         .{ "\\phantom{x}", "empty space" },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqualStrings(c[1], try speak(c[0], false, &out));
+    }
+}
+
+test "speech: max_input_len guard returns TooLong" {
+    var out: [64]u8 = undefined;
+    var big: [contract.max_input_len + 1]u8 = undefined;
+    @memset(&big, 'x');
+    try std.testing.expectError(error.TooLong, speak(&big, false, &out));
+}
+
+test "speech: common math symbols" {
+    var out: [256]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "\\forall x \\in S", "for all, x, is an element of, S" },
+        .{ "\\exists y", "there exists, y" },
+        .{ "A \\subset B \\subseteq C", "A, is a subset of, B, is a subset of or equal to, C" },
+        .{ "A \\cup B \\cap C", "A, union, B, intersection, C" },
+        .{ "x \\neq y \\to \\infty", "x, does not equal, y, right arrow, infinity" },
     };
     for (cases) |c| {
         try std.testing.expectEqualStrings(c[1], try speak(c[0], false, &out));

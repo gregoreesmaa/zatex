@@ -61,8 +61,10 @@ pub fn expectSameLayout(a: ir.Layout, b: ir.Layout) !void {
         try std.testing.expectEqual(x.size_units, y.size_units);
         try std.testing.expectEqual(x.x, y.x);
         try std.testing.expectEqual(x.baseline_y, y.baseline_y);
+        try std.testing.expectEqual(x.color, y.color);
         try std.testing.expectEqual(x.x_scale, y.x_scale);
         try std.testing.expectEqual(x.x_shear, y.x_shear);
+        try std.testing.expectEqual(x.mirrored, y.mirrored);
         try std.testing.expectEqualSlices(u16, x.glyphs, y.glyphs);
     }
     for (a.rules, b.rules) |x, y| try std.testing.expectEqual(x, y);
@@ -80,6 +82,10 @@ pub fn expectGrowsOrEqual(small: ir.Layout, big: ir.Layout) !void {
 /// total over caller `out`; truncates with a `...` marker (still
 /// deterministic, so truncated compares stay meaningful).
 pub fn layoutText(l: ir.Layout, out: []u8) []u8 {
+    return layoutTextInner(l, out, true);
+}
+
+fn layoutTextInner(l: ir.Layout, out: []u8, include_color: bool) []u8 {
     var f = Fmt{ .buf = out };
     f.int(@as(i64, l.width));
     f.ch('/');
@@ -95,6 +101,27 @@ pub fn layoutText(l: ir.Layout, out: []u8) []u8 {
         f.int(@as(i64, r.x));
         f.ch(',');
         f.int(@as(i64, r.baseline_y));
+        if (r.x_scale != 1000) {
+            f.ch(',');
+            f.ch('s');
+            f.int(r.x_scale);
+        }
+        if (r.x_shear != 0) {
+            f.ch(',');
+            f.ch('h');
+            f.int(r.x_shear);
+        }
+        if (r.mirrored) {
+            f.ch(',');
+            f.ch('m');
+        }
+        if (include_color) {
+            if (r.color) |c| {
+                f.ch(',');
+                f.ch('c');
+                f.uint(c);
+            }
+        }
         f.ch(':');
         for (r.glyphs) |g| {
             f.int(g);
@@ -118,6 +145,13 @@ pub fn layoutText(l: ir.Layout, out: []u8) []u8 {
             f.ch(if (r.diag == .up) 'u' else 'd');
             f.ch(',');
             f.int(@as(i64, r.thick));
+        }
+        if (include_color) {
+            if (r.color) |c| {
+                f.ch(',');
+                f.ch('c');
+                f.uint(c);
+            }
         }
         f.ch(';');
     }
@@ -153,6 +187,7 @@ pub fn expectSameGeometry(a: ir.Layout, b: ir.Layout) !void {
         try std.testing.expectEqual(x.baseline_y, y.baseline_y);
         try std.testing.expectEqual(x.x_scale, y.x_scale);
         try std.testing.expectEqual(x.x_shear, y.x_shear);
+        try std.testing.expectEqual(x.mirrored, y.mirrored);
         try std.testing.expectEqualSlices(u16, x.glyphs, y.glyphs);
     }
     for (a.rules, b.rules) |x, y| {
@@ -160,15 +195,17 @@ pub fn expectSameGeometry(a: ir.Layout, b: ir.Layout) !void {
         try std.testing.expectEqual(x.y, y.y);
         try std.testing.expectEqual(x.w, y.w);
         try std.testing.expectEqual(x.h, y.h);
+        try std.testing.expectEqual(x.diag, y.diag);
+        try std.testing.expectEqual(x.thick, y.thick);
     }
 }
 
-/// Canonical-dump identity: the `layoutText` bytes must match exactly.
-/// Same relation as `expectSameLayout`, asserted through the shared
-/// text dump (issue #40: color invariance via the canonical IR dump).
+/// Canonical geometry-dump identity: paint-ignored `layoutText` bytes
+/// must match exactly (issue #40: color invariance via the canonical IR
+/// dump).
 pub fn expectSameDump(a: ir.Layout, b: ir.Layout, bufa: []u8, bufb: []u8) !void {
-    const ta = layoutText(a, bufa);
-    const tb = layoutText(b, bufb);
+    const ta = layoutTextInner(a, bufa, false);
+    const tb = layoutTextInner(b, bufb, false);
     try std.testing.expectEqualStrings(ta, tb);
 }
 
@@ -232,4 +269,39 @@ test "ir text is canonical and bounded" {
     const t = layoutText(l, &tiny);
     try std.testing.expectEqual(@as(usize, 8), t.len);
     try std.testing.expect(std.mem.endsWith(u8, t, "..."));
+}
+
+test "ir text encodes non-default run and rule attributes" {
+    const runs = [_]ir.Run{.{
+        .font_id = 1,
+        .size_units = 1000,
+        .x = 10,
+        .baseline_y = 700,
+        .glyphs = &[_]u16{89},
+        .color = 0xFF0000FF,
+        .x_scale = 1500,
+        .x_shear = 200,
+        .mirrored = true,
+    }};
+    const rules = [_]ir.Rule{.{
+        .x = 0,
+        .y = 100,
+        .w = 500,
+        .h = 40,
+        .color = 0x00FF00FF,
+        .diag = .up,
+        .thick = 46,
+    }};
+    const l = ir.Layout{
+        .width = 500,
+        .height_above = 700,
+        .depth_below = 250,
+        .runs = &runs,
+        .rules = &rules,
+    };
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "500/700/250|1,1000,10,700,s1500,h200,m,c4278190335:89.;|0,100,500,40,u,46,c16711935;",
+        layoutText(l, &buf),
+    );
 }

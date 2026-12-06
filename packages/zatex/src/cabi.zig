@@ -79,6 +79,13 @@ pub const CRun = extern struct {
     /// `x_scale`: written only when the host stride reaches past it
     /// (bytes 24..28), so 24-stride hosts stay bit-identical.
     color: u32 = 0,
+    /// Faux-italic slant in per-mille (0 = upright, `ir.Run.x_shear`).
+    /// Written only when host stride >= 30 (`CAP_RUN_X_SHEAR`).
+    x_shear: i16 = 0,
+    /// Horizontally mirrored ink (0 = normal, 1 = mirrored, `ir.Run.mirrored`).
+    /// Written only when host stride >= 31 (`CAP_RUN_MIRRORED`).
+    mirrored: u8 = 0,
+    _pad0: u8 = 0,
 };
 
 /// Frozen v1 run prefix (issue #203): the 20-byte head every host
@@ -114,6 +121,10 @@ pub const crun_color_off: usize = 24;
 /// 22..28 carry `x_scale` without paint, exactly like the old
 /// 24-byte struct did — old hosts stay bit-identical.
 pub const crun_color_end: usize = 28;
+pub const crun_xshear_off: usize = 28;
+pub const crun_xshear_end: usize = 30;
+pub const crun_mirrored_off: usize = 30;
+pub const crun_mirrored_end: usize = 31;
 
 pub const CRule = extern struct {
     x: i32,
@@ -121,6 +132,28 @@ pub const CRule = extern struct {
     w: u32,
     h: u32,
 };
+
+pub const CRuleV2 = extern struct {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    color: u32 = 0,
+    thick: u32 = 0,
+    diag: u8 = 0,
+    _pad0: [3]u8 = .{ 0, 0, 0 },
+};
+
+pub const crule_v1_len: usize = 16;
+pub const crule_color_off: usize = 16;
+pub const crule_color_end: usize = 20;
+pub const crule_thick_off: usize = 20;
+pub const crule_thick_end: usize = 24;
+pub const crule_diag_off: usize = 24;
+pub const crule_diag_end: usize = 25;
+
+pub const cmetrics_v1_len: usize = @offsetOf(CMetrics, "glyph_variant");
+pub const clayout_v1_len: usize = @offsetOf(CLayout, "err_offset") + @sizeOf(u32);
 
 pub const CLayout = extern struct {
     width: u32,
@@ -204,6 +237,20 @@ pub const ERR_LIMIT: i32 = 10;
 const run_tail_fields = [_]struct { off: usize, end: usize }{
     .{ .off = crun_xscale_off, .end = crun_xscale_end }, // x_scale (#197)
     .{ .off = crun_color_off, .end = crun_color_end }, // color (#251)
+    .{ .off = crun_xshear_off, .end = crun_xshear_end }, // x_shear (issue 11)
+    .{ .off = crun_mirrored_off, .end = crun_mirrored_end }, // mirrored (issue 11)
+};
+
+const rule_tail_fields = [_]struct { off: usize, end: usize }{
+    .{ .off = crule_color_off, .end = crule_color_end },
+    .{ .off = crule_thick_off, .end = crule_thick_end },
+    .{ .off = crule_diag_off, .end = crule_diag_end },
+};
+
+const layout_tail_fields = [_]struct { off: usize, end: usize }{
+    .{ .off = @offsetOf(CLayout, "err_msg"), .end = @offsetOf(CLayout, "err_msg") + @sizeOf(?[*]const u8) },
+    .{ .off = @offsetOf(CLayout, "err_msg_len"), .end = @offsetOf(CLayout, "err_msg_len") + @sizeOf(usize) },
+    .{ .off = @offsetOf(CLayout, "err_code"), .end = @offsetOf(CLayout, "err_code") + @sizeOf(i32) },
 };
 
 /// Strided, alignment-safe run store: the frozen v1 prefix plus each
@@ -223,6 +270,27 @@ inline fn writeRun(dst: [*]u8, stride: usize, src: *const CRun) void {
     }
 }
 
+inline fn writeRule(dst: [*]u8, stride: usize, src: *const CRuleV2) void {
+    const src_bytes = std.mem.asBytes(src);
+    @memcpy(dst[0..crule_v1_len], src_bytes[0..crule_v1_len]);
+    for (rule_tail_fields) |f| {
+        if (stride >= f.end) {
+            @memcpy(dst[f.off..f.end], src_bytes[f.off..f.end]);
+        }
+    }
+}
+
+fn writeLayout(dst_opaque: *anyopaque, layout_size: usize, src: *const CLayout) void {
+    const dst: [*]u8 = @ptrCast(dst_opaque);
+    const src_bytes = std.mem.asBytes(src);
+    @memcpy(dst[0..clayout_v1_len], src_bytes[0..clayout_v1_len]);
+    for (layout_tail_fields) |f| {
+        if (layout_size >= f.end) {
+            @memcpy(dst[f.off..f.end], src_bytes[f.off..f.end]);
+        }
+    }
+}
+
 /// Capability bits for `zatex_capabilities` (issue #262): one
 /// `dlsym`-free word negotiated once, so hosts branch on bits instead
 /// of accreting per-symbol probes (`_ex` for `x_scale` today, a color
@@ -233,6 +301,9 @@ pub const CAP_X_SCALE: u32 = 1 << 0;
 pub const CAP_RUN_COLOR: u32 = 1 << 1;
 pub const CAP_NEED_COUNTS: u32 = 1 << 2;
 pub const CAP_ERR_CODE: u32 = 1 << 3;
+pub const CAP_RUN_X_SHEAR: u32 = 1 << 4;
+pub const CAP_RUN_MIRRORED: u32 = 1 << 5;
+pub const CAP_LAYOUT_V2: u32 = 1 << 6;
 
 /// Coarse `status` plus fine `err_code` for one `LayoutError`.
 const StatusCode = struct { status: i32, code: i32 };
@@ -339,18 +410,24 @@ fn layoutUtf8Impl(
     src_ptr: ?[*]const u8,
     src_len: usize,
     display_mode: bool,
-    metrics: ?*const CMetrics,
+    metrics: ?*const anyopaque,
+    metrics_size: usize,
     runs_ptr: ?*anyopaque,
     runs_cap: usize,
     runs_stride: usize,
-    rules_ptr: ?[*]CRule,
+    rules_ptr: ?*anyopaque,
     rules_cap: usize,
+    rules_stride: usize,
     glyphs_ptr: ?[*]u16,
     glyphs_cap: usize,
-    out_ptr: ?*CLayout,
+    nglyphs_out: ?*usize,
+    out_ptr: ?*anyopaque,
+    layout_size: usize,
 ) i32 {
+    if (nglyphs_out) |p| p.* = 0;
     const out = out_ptr orelse return STATUS_NO_SPACE;
-    out.* = .{
+    if (layout_size < clayout_v1_len) return STATUS_LIMIT;
+    var local_out: CLayout = .{
         .width = 0,
         .height_above = 0,
         .depth_below = 0,
@@ -365,15 +442,35 @@ fn layoutUtf8Impl(
         // shape keeps this code.
         .err_code = ERR_NO_SPACE,
     };
-    const m = metrics orelse return STATUS_NO_SPACE;
-    if (src_len > zatex.max_input_len) {
-        out.status = STATUS_TOO_LONG;
-        out.err_code = ERR_OVERFLOW_INPUT;
-        return out.status;
+    const m_raw = metrics orelse {
+        writeLayout(out, layout_size, &local_out);
+        return STATUS_NO_SPACE;
+    };
+    if (metrics_size < cmetrics_v1_len) {
+        local_out.status = STATUS_LIMIT;
+        local_out.err_code = ERR_LIMIT;
+        writeLayout(out, layout_size, &local_out);
+        return STATUS_LIMIT;
     }
-    const src = (src_ptr orelse return STATUS_NO_SPACE)[0..src_len];
-    const host = Host{ .m = m };
-    const prov = hostProvider(m, &host);
+    // Copy only whole pointer-sized fields up to metrics_size so newer
+    // dylibs never read past older host CMetrics structs.
+    var local_m: CMetrics = std.mem.zeroes(CMetrics);
+    const ptr_sz = @sizeOf(?*const anyopaque);
+    const safe_m = (@min(metrics_size, @sizeOf(CMetrics)) / ptr_sz) * ptr_sz;
+    @memcpy(std.mem.asBytes(&local_m)[0..safe_m], @as([*]const u8, @ptrCast(m_raw))[0..safe_m]);
+
+    if (src_len > zatex.max_input_len) {
+        local_out.status = STATUS_TOO_LONG;
+        local_out.err_code = ERR_OVERFLOW_INPUT;
+        writeLayout(out, layout_size, &local_out);
+        return local_out.status;
+    }
+    const src = (src_ptr orelse {
+        writeLayout(out, layout_size, &local_out);
+        return STATUS_NO_SPACE;
+    })[0..src_len];
+    const host = Host{ .m = &local_m };
+    const prov = hostProvider(&local_m, &host);
     // Scratch overlay (zero heap): layout completes into ceiling-size
     // stack temporaries before caller buffers are touched, so a
     // layable formula's exact needs are always known with one pass —
@@ -389,76 +486,78 @@ fn layoutUtf8Impl(
         // over-ceiling request (more informative than the historical
         // shape status, which only wins for layable formulas below).
         const sc = toStatusCode(e);
-        out.status = sc.status;
-        out.err_code = sc.code;
-        out.err_offset = diag.offset;
+        local_out.status = sc.status;
+        local_out.err_code = sc.code;
+        local_out.err_offset = diag.offset;
         // `Diag.message` crosses the ABI (issues #126/#136): static
         // storage, so the pointer outlives the call unconditionally.
         // Empty messages surface as null (no partial reads).
         if (diag.message.len > 0) {
-            out.err_msg = diag.message.ptr;
-            out.err_msg_len = diag.message.len;
+            local_out.err_msg = diag.message.ptr;
+            local_out.err_msg_len = diag.message.len;
         } else {
-            out.err_msg = null;
-            out.err_msg_len = 0;
+            local_out.err_msg = null;
+            local_out.err_msg_len = 0;
         }
         // A NoSpace here needs past the ceilings/pools: even maximum
         // buffers cannot succeed, so the zeroed counts above already
         // say "exceeds capacity" — nothing to measure.
-        return out.status;
+        writeLayout(out, layout_size, &local_out);
+        return local_out.status;
     };
-    // Host-visible needs: run count, rect-projected rule count (skips
-    // `diag` strikes, exactly as the translate loop below), and
-    // backing glyphs.
+    // Host-visible needs: run count, rule count (skips `diag` strikes
+    // unless caller's rule stride reaches `diag`), and backing glyphs.
+    const want_diag = rules_stride >= crule_diag_end;
     var need_rules: u32 = 0;
     for (l.rules) |r| {
-        if (r.diag != .none) continue;
+        if (!want_diag and r.diag != .none) continue;
         need_rules += 1;
     }
     var need_glyphs: usize = 0;
     for (l.runs) |r| need_glyphs += r.glyphs.len;
     const need_runs: u32 = @intCast(l.runs.len);
+    if (nglyphs_out) |p| p.* = need_glyphs;
+
+    // Clamp caller caps to engine ceilings so standard C oversized or
+    // doubling scratch buffers work cleanly (issue 11).
+    const eff_runs_cap = @min(runs_cap, runs_tmp.len);
+    const eff_rules_cap = @min(rules_cap, rules_tmp.len);
+    const eff_glyphs_cap = @min(glyphs_cap, glyph_tmp.len);
+
     // Space failures carry the needs (issue #263) through one shared
-    // store: a null-buffer probe reports NO_SPACE even when the caps
-    // are also over ceiling (the historical precedence). Caller
-    // buffers stay untouched, same as the old ceilings check.
-    const short = need_runs > runs_cap or need_rules > rules_cap or need_glyphs > glyphs_cap;
+    // store: a null-buffer probe reports NO_SPACE. Caller buffers stay
+    // untouched.
+    const short = need_runs > eff_runs_cap or need_rules > eff_rules_cap or need_glyphs > eff_glyphs_cap;
     const probe = runs_ptr == null or rules_ptr == null or glyphs_ptr == null;
-    if (probe or short or runs_cap > runs_tmp.len or rules_cap > rules_tmp.len or runs_stride < crun_v1_len) {
-        out.status = if (probe or short) STATUS_NO_SPACE else STATUS_LIMIT;
-        out.err_offset = 0;
-        out.nruns = need_runs;
-        out.nrules = need_rules;
+    const bad_stride = runs_stride < crun_v1_len or rules_stride < crule_v1_len;
+    if (probe or short or bad_stride) {
+        local_out.status = if (probe or short) STATUS_NO_SPACE else STATUS_LIMIT;
+        local_out.err_offset = 0;
+        local_out.nruns = need_runs;
+        local_out.nrules = need_rules;
         if (probe or short) {
             // Retryable caller-buffer overflow (issue #273 refines the
             // status with the need-counts from #263): name the first
-            // short buffer in runs/rules/glyphs priority. A
-            // null-buffer probe names its first null the same way, so
-            // hosts grow exactly one buffer per retry. One of the two
-            // arms always fires here — `probe or short` guarantees it.
-            const runs_short = runs_ptr == null or need_runs > runs_cap;
-            const rules_short = rules_ptr == null or need_rules > rules_cap;
-            out.err_code = if (runs_short)
+            // short buffer in runs/rules/glyphs priority.
+            const runs_short = runs_ptr == null or need_runs > eff_runs_cap;
+            const rules_short = rules_ptr == null or need_rules > eff_rules_cap;
+            local_out.err_code = if (runs_short)
                 ERR_OVERFLOW_RUNS
             else if (rules_short)
                 ERR_OVERFLOW_RULES
             else
                 ERR_OVERFLOW_GLYPHS;
         } else {
-            // Over-ceiling caps or a short stride: the request shape,
-            // not the buffers. The needs still cross (measured above
-            // into ceiling temps) for the corrected retry.
-            out.err_code = ERR_LIMIT;
+            // Short stride: the request shape, not the buffers.
+            local_out.err_code = ERR_LIMIT;
         }
-        return out.status;
+        writeLayout(out, layout_size, &local_out);
+        return local_out.status;
     }
-    // Reinterpret caller buffers as Zig slices. Runs arrive as an
-    // opaque base: the host's element size (`runs_stride`) is the
-    // only stride the engine ever uses (issue #203), so old-sized
-    // slots stay aligned no matter what the current `CRun` holds.
+    // Reinterpret caller buffers as opaque/typed bases.
     const runs_base: [*]u8 = @ptrCast(runs_ptr.?);
-    const rules_z = rules_ptr.?[0..rules_cap];
-    const glyphs = glyphs_ptr.?[0..glyphs_cap];
+    const rules_base: [*]u8 = @ptrCast(rules_ptr.?);
+    const glyphs = glyphs_ptr.?[0..eff_glyphs_cap];
     // Energy (#155): glyph slices emit run-sequentially into the temp,
     // so `glyph_start` is a running cursor — no per-run pointer
     // subtraction. Debug builds assert contiguity against the old
@@ -481,38 +580,55 @@ fn layoutUtf8Impl(
             // Paint (issue #251): 0 is ambient (`ir.Run.color == null`),
             // so unstylized formulas cross exactly as before.
             .color = r.color orelse 0,
+            .x_shear = r.x_shear,
+            .mirrored = if (r.mirrored) 1 else 0,
         };
         // One mechanism (issue #271): the field table decides what
         // lands — no per-field branches here.
         const off = std.math.mul(usize, i, runs_stride) catch {
             // Absurd strides only (caps were pre-checked): same LIMIT
             // shape with the already-known needs.
-            out.status = STATUS_LIMIT;
-            out.err_code = ERR_LIMIT;
-            out.err_offset = 0;
-            out.nruns = need_runs;
-            out.nrules = need_rules;
-            return out.status;
+            local_out.status = STATUS_LIMIT;
+            local_out.err_code = ERR_LIMIT;
+            local_out.err_offset = 0;
+            local_out.nruns = need_runs;
+            local_out.nrules = need_rules;
+            writeLayout(out, layout_size, &local_out);
+            return local_out.status;
         };
         writeRun(runs_base + off, runs_stride, &v);
         ng += @intCast(r.glyphs.len);
     }
-    // The frozen narrow surface projects filled rects only: diagonal
-    // strikes (issue #107 `Rule.diag`) have no rect form, so they are
-    // skipped rather than misdrawn. (Run paint does cross — see `CRun.color`
-    // — but rects carry no paint on this surface: `\colorbox` bodies
-    // keep their run colors while the background rect stays ambient.)
-    // Energy (#155): the recount above pre-verified the cap, so this
-    // pass is a plain copy — no incremental check, no partial writes.
+    // Emit rules strided by `rules_stride`: v1/ex stride 16 (rect-only,
+    // skipping `diag != .none`); v2 hosts passing sizeof(CRuleV2) receive
+    // color, thick, and diag including diagonal strikes.
     var nrules: u32 = 0;
     for (l.rules) |r| {
-        if (r.diag != .none) continue;
-        rules_z[nrules] = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+        if (!want_diag and r.diag != .none) continue;
+        const rv: CRuleV2 = .{
+            .x = r.x,
+            .y = r.y,
+            .w = r.w,
+            .h = r.h,
+            .color = r.color orelse 0,
+            .thick = r.thick,
+            .diag = @intFromEnum(r.diag),
+        };
+        const off = std.math.mul(usize, nrules, rules_stride) catch {
+            local_out.status = STATUS_LIMIT;
+            local_out.err_code = ERR_LIMIT;
+            local_out.err_offset = 0;
+            local_out.nruns = need_runs;
+            local_out.nrules = need_rules;
+            writeLayout(out, layout_size, &local_out);
+            return local_out.status;
+        };
+        writeRule(rules_base + off, rules_stride, &rv);
         nrules += 1;
     }
     // Backing glyphs: pre-sized above, one bulk copy.
     @memcpy(glyphs[0..need_glyphs], glyph_tmp[0..need_glyphs]);
-    out.* = .{
+    local_out = .{
         .width = l.width,
         .height_above = l.height_above,
         .depth_below = l.depth_below,
@@ -524,6 +640,7 @@ fn layoutUtf8Impl(
         .err_msg_len = 0,
         .err_code = ERR_OK,
     };
+    writeLayout(out, layout_size, &local_out);
     return STATUS_OK;
 }
 
@@ -537,8 +654,8 @@ fn layoutUtf8Impl(
 /// the v1 prefix only — never `x_scale`, never `color` — so hosts
 /// compiled against the old struct stay bit-identical across dylib
 /// updates: they draw unstretched in the ambient paint, exactly as
-/// before (issue #203). Hosts compiled against the 28-byte
-/// `zatex_run_t` call `zatex_layout_utf8_ex`.
+/// before (issue #203). Hosts compiled against `zatex_run_t` call
+/// `zatex_layout_utf8_ex` or `zatex_layout_utf8_v2`.
 export fn zatex_layout_utf8(
     src_ptr: ?[*]const u8,
     src_len: usize,
@@ -552,29 +669,30 @@ export fn zatex_layout_utf8(
     glyphs_cap: usize,
     out_ptr: ?*CLayout,
 ) i32 {
-    return layoutUtf8Impl(src_ptr, src_len, display_mode, metrics, runs_ptr, runs_cap, crun_v1_len, rules_ptr, rules_cap, glyphs_ptr, glyphs_cap, out_ptr);
+    return layoutUtf8Impl(
+        src_ptr,
+        src_len,
+        display_mode,
+        metrics,
+        @sizeOf(CMetrics),
+        runs_ptr,
+        runs_cap,
+        crun_v1_len,
+        rules_ptr,
+        rules_cap,
+        crule_v1_len,
+        glyphs_ptr,
+        glyphs_cap,
+        null,
+        out_ptr,
+        @sizeOf(CLayout),
+    );
 }
 
 /// Stride-negotiated layout entry (issue #203): identical to
 /// `zatex_layout_utf8`, except `runs` elements are `runs_stride`
 /// bytes wide — pass `sizeof` the host's run struct
-/// (`sizeof(zatex_run_t)`, 28 today).
-///
-/// Stride contract: the engine writes the frozen v1 prefix (bytes
-/// 0..20) into every element, `x_scale` (bytes 20..22) only when
-/// `runs_stride >= 22`, and `color` (bytes 24..28) only when
-/// `runs_stride >= 28`; every other tail byte (including struct
-/// padding at 22..24) is left untouched. Strides below 20 fail with
-/// `STATUS_LIMIT` without touching the runs buffer. A future wider
-/// host struct keeps working: the engine never writes past its known
-/// 28 bytes, and never strides wider than the host's own size.
-///
-/// Pairing: hosts wanting `x_scale`/`color` need a dylib exporting
-/// this entry — `dlsym` it and fall back to `zatex_layout_utf8` when
-/// absent (old dylib), drawing unstretched in the ambient paint — or
-/// negotiate once via `zatex_capabilities` (issue #262) and branch on
-/// `CAP_X_SCALE`/`CAP_RUN_COLOR`. The v1 entry is safe with any
-/// dylib/host mix.
+/// (`sizeof(zatex_run_t)`, 32 today).
 export fn zatex_layout_utf8_ex(
     src_ptr: ?[*]const u8,
     src_len: usize,
@@ -589,20 +707,75 @@ export fn zatex_layout_utf8_ex(
     glyphs_cap: usize,
     out_ptr: ?*CLayout,
 ) i32 {
-    return layoutUtf8Impl(src_ptr, src_len, display_mode, metrics, runs_ptr, runs_cap, runs_stride, rules_ptr, rules_cap, glyphs_ptr, glyphs_cap, out_ptr);
+    return layoutUtf8Impl(
+        src_ptr,
+        src_len,
+        display_mode,
+        metrics,
+        @sizeOf(CMetrics),
+        runs_ptr,
+        runs_cap,
+        runs_stride,
+        rules_ptr,
+        rules_cap,
+        crule_v1_len,
+        glyphs_ptr,
+        glyphs_cap,
+        null,
+        out_ptr,
+        @sizeOf(CLayout),
+    );
+}
+
+/// Struct-size-checked v2 layout entry (issue 11): negotiates
+/// `metrics_size`, `runs_stride`, `rules_stride`, and `layout_size`
+/// so newer dylibs never read or write past older host structs, and
+/// hosts can negotiate `CRuleV2` (`color`, `thick`, `diag`) and exact
+/// glyph counts via optional `nglyphs_out`.
+export fn zatex_layout_utf8_v2(
+    src_ptr: ?[*]const u8,
+    src_len: usize,
+    display_mode: bool,
+    metrics: ?*const anyopaque,
+    metrics_size: usize,
+    runs_ptr: ?*anyopaque,
+    runs_cap: usize,
+    runs_stride: usize,
+    rules_ptr: ?*anyopaque,
+    rules_cap: usize,
+    rules_stride: usize,
+    glyphs_ptr: ?[*]u16,
+    glyphs_cap: usize,
+    nglyphs_out: ?*usize,
+    out_ptr: ?*anyopaque,
+    layout_size: usize,
+) i32 {
+    return layoutUtf8Impl(
+        src_ptr,
+        src_len,
+        display_mode,
+        metrics,
+        metrics_size,
+        runs_ptr,
+        runs_cap,
+        runs_stride,
+        rules_ptr,
+        rules_cap,
+        rules_stride,
+        glyphs_ptr,
+        glyphs_cap,
+        nglyphs_out,
+        out_ptr,
+        layout_size,
+    );
 }
 
 /// Capability word (issue #262): bitmask of `CAP_*` bits negotiated
 /// once, so hosts branch on capability bits instead of per-symbol
-/// `dlsym` probing. The `_ex` pairing keeps working (a present `_ex`
-/// implies `CAP_X_SCALE`, a 28-stride paint implies `CAP_RUN_COLOR`),
-/// but new extensions stop multiplying loader paths: probe this one
-/// symbol, fall back to the v1 surface when absent (old dylib).
-/// `CAP_ERR_CODE` (issue #273) guards `CLayout.err_code`: a dylib
-/// predating it never writes the field, so hosts zero-initialize the
-/// layout struct and only read the code when the bit is set.
+/// `dlsym` probing.
 export fn zatex_capabilities() u32 {
-    return CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE;
+    return CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE |
+        CAP_RUN_X_SHEAR | CAP_RUN_MIRRORED | CAP_LAYOUT_V2;
 }
 
 /// Packed semantic version, ABI-stable (issue #276): `major << 16 |
@@ -770,7 +943,10 @@ test "cabi run layout is frozen v1 plus appended tails (issues #197, #251)" {
         std.debug.assert(@offsetOf(CRun, "glyph_start") == 12);
         std.debug.assert(@offsetOf(CRun, "glyph_count") == 16);
         std.debug.assert(@offsetOf(CRun, "x_scale") == 20);
-        std.debug.assert(@sizeOf(CRun) == 28);
+        std.debug.assert(@offsetOf(CRun, "color") == 24);
+        std.debug.assert(@offsetOf(CRun, "x_shear") == 28);
+        std.debug.assert(@offsetOf(CRun, "mirrored") == 30);
+        std.debug.assert(@sizeOf(CRun) == 32);
         // The v1 prefix type is the head of `CRun`, 20 bytes flat.
         std.debug.assert(@sizeOf(CRunV1) == crun_v1_len);
         std.debug.assert(@offsetOf(CRunV1, "font_id") == @offsetOf(CRun, "font_id"));
@@ -785,8 +961,16 @@ test "cabi run layout is frozen v1 plus appended tails (issues #197, #251)" {
         // 4-aligned, so color lands at 24.
         std.debug.assert(crun_color_off == @offsetOf(CRun, "color"));
         std.debug.assert(crun_color_end == @offsetOf(CRun, "color") + @sizeOf(u32));
-        // The rect surface is untouched by this change.
+        std.debug.assert(crun_xshear_off == @offsetOf(CRun, "x_shear"));
+        std.debug.assert(crun_xshear_end == @offsetOf(CRun, "x_shear") + @sizeOf(i16));
+        std.debug.assert(crun_mirrored_off == @offsetOf(CRun, "mirrored"));
+        std.debug.assert(crun_mirrored_end == @offsetOf(CRun, "mirrored") + @sizeOf(u8));
+        // The v1 rect surface is untouched; v2 appends color/thick/diag.
         std.debug.assert(@sizeOf(CRule) == 16);
+        std.debug.assert(@sizeOf(CRuleV2) == 28);
+        std.debug.assert(crule_color_off == @offsetOf(CRuleV2, "color"));
+        std.debug.assert(crule_thick_off == @offsetOf(CRuleV2, "thick"));
+        std.debug.assert(crule_diag_off == @offsetOf(CRuleV2, "diag"));
     }
 }
 
@@ -912,15 +1096,16 @@ test "cabi _ex negotiates run stride (issue #203)" {
         if (r.x_scale != 1000) stretched = true;
     }
     try std.testing.expect(stretched);
-    // A future 32-byte struct: heads, `x_scale`, and `color` land; the
-    // pad (22..24) and the unknown tail (28..32) stay canary.
-    var wide: [8 * 32]u8 = undefined;
+    // A future 40-byte struct: heads, `x_scale`, `color`, `x_shear`,
+    // and `mirrored` land; pads (22..24, 31) and unknown tail (32..40)
+    // stay canary.
+    var wide: [8 * 40]u8 = undefined;
     @memset(&wide, 0xAA);
     var wout: CLayout = undefined;
-    try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &wide, 8, 32, &ref_rules, ref_rules.len, &ref_glyphs, ref_glyphs.len, &wout));
+    try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &wide, 8, 40, &ref_rules, ref_rules.len, &ref_glyphs, ref_glyphs.len, &wout));
     try std.testing.expectEqual(ref_out.nruns, wout.nruns);
     for (0..wout.nruns) |i| {
-        const slot = wide[i * 32 ..][0..32];
+        const slot = wide[i * 40 ..][0..40];
         var s: CRunV1 = undefined;
         @memcpy(std.mem.asBytes(&s), slot[0..crun_v1_len]);
         try std.testing.expectEqual(ref[i].font_id, s.font_id);
@@ -932,14 +1117,19 @@ test "cabi _ex negotiates run stride (issue #203)" {
         @memcpy(std.mem.asBytes(&got), slot[crun_xscale_off..][0..2]);
         try std.testing.expectEqual(ref[i].x_scale, got);
         // Paint crosses the same way at 24..28 (ambient zero here);
-        // the pad and the unknown tail stay canary.
+        // `x_shear` at 28..30, `mirrored` at 30..31; pads and unknown
+        // tail stay canary.
         var paint: u32 = undefined;
         @memcpy(std.mem.asBytes(&paint), slot[crun_color_off..][0..4]);
         try std.testing.expectEqual(ref[i].color, paint);
+        var shear: i16 = undefined;
+        @memcpy(std.mem.asBytes(&shear), slot[crun_xshear_off..][0..2]);
+        try std.testing.expectEqual(ref[i].x_shear, shear);
+        try std.testing.expectEqual(ref[i].mirrored, slot[crun_mirrored_off]);
         for (slot[crun_xscale_end..crun_color_off]) |b| {
             try std.testing.expectEqual(@as(u8, 0xAA), b);
         }
-        for (slot[crun_color_end..]) |b| {
+        for (slot[crun_mirrored_end..]) |b| {
             try std.testing.expectEqual(@as(u8, 0xAA), b);
         }
     }
@@ -1267,19 +1457,22 @@ test "cabi carries Diag.message bytes on failure (issues #126, #136)" {
     }
 }
 
-test "cabi reports Limit above engine ceilings" {
+test "cabi clamps caps above engine ceilings (issue 11)" {
     const m: CMetrics = .{ .ctx = null, .glyph_id = null, .advance = null, .rule_thickness = null };
     var runs: [4]CRun = undefined;
     var rules: [4]CRule = undefined;
-    var glyphs: [16]u16 = undefined;
+    var glyphs: [4096]u16 = undefined;
     var big_runs: [300]CRun = undefined;
     var big_rules: [100]CRule = undefined;
     var out: CLayout = undefined;
     const src = "x";
+    // Oversized caller scratch buffers clamp cleanly to engine ceilings.
     const st_runs = zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big_runs, big_runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out);
-    try std.testing.expectEqual(STATUS_LIMIT, st_runs);
+    try std.testing.expectEqual(STATUS_OK, st_runs);
+    try std.testing.expectEqual(ERR_OK, out.err_code);
     const st_rules = zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &runs, runs.len, @sizeOf(CRun), &big_rules, big_rules.len, &glyphs, glyphs.len, &out);
-    try std.testing.expectEqual(STATUS_LIMIT, st_rules);
+    try std.testing.expectEqual(STATUS_OK, st_rules);
+    try std.testing.expectEqual(ERR_OK, out.err_code);
     // At-ceiling buffers still serve small formulas.
     var cap_runs: [256]CRun = undefined;
     var cap_rules: [64]CRule = undefined;
@@ -1496,8 +1689,15 @@ test "cabi capabilities bitmask (issue #262)" {
     try std.testing.expectEqual(CAP_RUN_COLOR, @as(u32, 1) << 1);
     try std.testing.expectEqual(CAP_NEED_COUNTS, @as(u32, 1) << 2);
     try std.testing.expectEqual(CAP_ERR_CODE, @as(u32, 1) << 3);
+    try std.testing.expectEqual(CAP_RUN_X_SHEAR, @as(u32, 1) << 4);
+    try std.testing.expectEqual(CAP_RUN_MIRRORED, @as(u32, 1) << 5);
+    try std.testing.expectEqual(CAP_LAYOUT_V2, @as(u32, 1) << 6);
     const caps = zatex_capabilities();
-    try std.testing.expectEqual(CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE, caps);
+    try std.testing.expectEqual(
+        CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE |
+            CAP_RUN_X_SHEAR | CAP_RUN_MIRRORED | CAP_LAYOUT_V2,
+        caps,
+    );
     // Deterministic across calls (pure constant, no provider state).
     try std.testing.expectEqual(caps, zatex_capabilities());
 }
@@ -1564,10 +1764,20 @@ test "cabi run tails cross complete fields only (issue #271)" {
                 @memcpy(std.mem.asBytes(&paint), slot[crun_color_off..crun_color_end]);
                 try std.testing.expectEqual(ref[i].color, paint);
             }
+            var shear: i16 = undefined;
+            if (stride >= crun_xshear_end) {
+                @memcpy(std.mem.asBytes(&shear), slot[crun_xshear_off..crun_xshear_end]);
+                try std.testing.expectEqual(ref[i].x_shear, shear);
+            }
+            if (stride >= crun_mirrored_end) {
+                try std.testing.expectEqual(ref[i].mirrored, slot[crun_mirrored_off]);
+            }
             for (slot, 0..) |b, j| {
                 const in_scale = j >= crun_xscale_off and j < crun_xscale_end and stride >= crun_xscale_end;
                 const in_paint = j >= crun_color_off and j < crun_color_end and stride >= crun_color_end;
-                if (!in_scale and !in_paint and j >= crun_v1_len) {
+                const in_shear = j >= crun_xshear_off and j < crun_xshear_end and stride >= crun_xshear_end;
+                const in_mirrored = j >= crun_mirrored_off and j < crun_mirrored_end and stride >= crun_mirrored_end;
+                if (!in_scale and !in_paint and !in_shear and !in_mirrored and j >= crun_v1_len) {
                     try std.testing.expectEqual(@as(u8, 0xAA), b);
                 }
             }
@@ -1778,15 +1988,15 @@ test "cabi err_code refines status (issue #273)" {
         try std.testing.expectEqual(@as(u32, 0), out.nruns);
         try std.testing.expectEqual(@as(u32, 0), out.nrules);
     }
-    // Request-shape failures: over-ceiling caps and short strides.
+    // Oversized caps clamp cleanly; short strides fail LIMIT.
     {
         const src = "x";
         var big_runs: [300]CRun = undefined;
         var rules: [4]CRule = undefined;
         var glyphs: [16]u16 = undefined;
         var out: CLayout = undefined;
-        try std.testing.expectEqual(STATUS_LIMIT, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big_runs, big_runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
-        try std.testing.expectEqual(ERR_LIMIT, out.err_code);
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big_runs, big_runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
+        try std.testing.expectEqual(ERR_OK, out.err_code);
         var probe: [8]CRun = undefined;
         var o2: CLayout = undefined;
         try std.testing.expectEqual(STATUS_LIMIT, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &probe, probe.len, 19, &rules, rules.len, &glyphs, glyphs.len, &o2));
@@ -1864,17 +2074,20 @@ test "cabi reports needed counts on space failures (issue #263)" {
         var rout: CLayout = undefined;
         try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &runs, out.nruns, @sizeOf(CRun), &rules, out.nrules, &glyphs, glyphs.len, &rout));
     }
-    // Over-ceiling request: STATUS_LIMIT, but the needs still cross —
-    // the host learns its 300-run ask was over ceiling and the true
-    // need fits small buffers.
+    // Oversized buffers clamp cleanly to ceilings (issue 11), while a
+    // short stride still reports STATUS_LIMIT with measured needs.
     {
         var big: [300]CRun = undefined;
         var rules: [64]CRule = undefined;
         var glyphs: [4096]u16 = undefined;
         var out: CLayout = undefined;
-        try std.testing.expectEqual(STATUS_LIMIT, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big, big.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big, big.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
         try std.testing.expectEqual(ref_out.nruns, out.nruns);
         try std.testing.expectEqual(ref_out.nrules, out.nrules);
+        var out_lim: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_LIMIT, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &big, big.len, 19, &rules, rules.len, &glyphs, glyphs.len, &out_lim));
+        try std.testing.expectEqual(ref_out.nruns, out_lim.nruns);
+        try std.testing.expectEqual(ref_out.nrules, out_lim.nrules);
     }
     // Null-buffer probe: NO_SPACE with the needs, allocate, succeed.
     {
@@ -1938,6 +2151,197 @@ test "zatex_version packs 16/8/8 with round-trip (issue #276)" {
     // above): `provider_version` rides its own word and is never
     // mixed into this one by construction (cabi.zig reads only
     // `zatex.version` here).
+}
+
+test "cabi carries x_shear and mirrored tails (issue 11)" {
+    const S = struct {
+        fn gid(_: ?*const anyopaque, _: u16, cp: u32) callconv(.c) u16 {
+            return @intCast(cp & 0xFFFF);
+        }
+        fn adv(_: ?*const anyopaque, _: u16, _: u16) callconv(.c) i32 {
+            return 500;
+        }
+        fn rt(_: ?*const anyopaque, _: u16, _: u32) callconv(.c) i32 {
+            return 40;
+        }
+    };
+    const m: CMetrics = .{ .ctx = null, .glyph_id = S.gid, .advance = S.adv, .rule_thickness = S.rt };
+    // `\imath` triggers faux-italic `x_shear` > 0 under the default math face.
+    {
+        const src = "\\imath";
+        var runs: [8]CRun = undefined;
+        var rules: [4]CRule = undefined;
+        var glyphs: [32]u16 = undefined;
+        var out: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
+        try std.testing.expect(out.nruns > 0);
+        var saw_shear = false;
+        for (runs[0..out.nruns]) |r| {
+            if (r.x_shear != 0) saw_shear = true;
+            try std.testing.expectEqual(@as(u8, 0), r.mirrored);
+        }
+        try std.testing.expect(saw_shear);
+    }
+    // `\reflectbox{x}` sets `mirrored == 1`.
+    {
+        const src = "\\reflectbox{x}";
+        var runs: [8]CRun = undefined;
+        var rules: [4]CRule = undefined;
+        var glyphs: [32]u16 = undefined;
+        var out: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_ex(src.ptr, src.len, false, &m, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out));
+        try std.testing.expect(out.nruns > 0);
+        var saw_mirrored = false;
+        for (runs[0..out.nruns]) |r| {
+            if (r.mirrored == 1) saw_mirrored = true;
+        }
+        try std.testing.expect(saw_mirrored);
+    }
+}
+
+test "cabi v2 struct-size safety, rule v2 tails, and nglyphs_out (issue 11)" {
+    const S = struct {
+        fn gid(_: ?*const anyopaque, _: u16, cp: u32) callconv(.c) u16 {
+            return @intCast(cp & 0xFFFF);
+        }
+        fn adv(_: ?*const anyopaque, _: u16, _: u16) callconv(.c) i32 {
+            return 500;
+        }
+        fn rt(_: ?*const anyopaque, _: u16, _: u32) callconv(.c) i32 {
+            return 40;
+        }
+        fn ext(_: ?*const anyopaque, _: u16, _: u16) callconv(.c) CExtents {
+            return .{ .ha = 900, .db = 300 };
+        }
+    };
+    const m: CMetrics = .{ .ctx = null, .glyph_id = S.gid, .advance = S.adv, .rule_thickness = S.rt, .extents = S.ext };
+
+    // 1. Short layout_size (< clayout_v1_len) fails STATUS_LIMIT without writing out_ptr.
+    {
+        var raw_out: [64]u8 = undefined;
+        @memset(&raw_out, 0xAA);
+        var runs: [8]CRun = undefined;
+        var rules: [8]CRuleV2 = undefined;
+        var glyphs: [32]u16 = undefined;
+        var ng: usize = 999;
+        const src = "x";
+        const st = zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), &runs, runs.len, @sizeOf(CRun), &rules, rules.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, &ng, &raw_out, clayout_v1_len - 1);
+        try std.testing.expectEqual(STATUS_LIMIT, st);
+        try std.testing.expectEqual(@as(usize, 0), ng);
+        for (raw_out) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+    }
+
+    // 2. Old v1 layout_size (28 bytes) never writes past byte 28.
+    {
+        var raw_out: [64]u8 = undefined;
+        @memset(&raw_out, 0xAA);
+        var runs: [8]CRun = undefined;
+        var rules: [8]CRuleV2 = undefined;
+        var glyphs: [32]u16 = undefined;
+        var ng: usize = 0;
+        const src = "x+y";
+        const st = zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), &runs, runs.len, @sizeOf(CRun), &rules, rules.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, &ng, &raw_out, clayout_v1_len);
+        try std.testing.expectEqual(STATUS_OK, st);
+        try std.testing.expect(ng > 0);
+        for (raw_out[clayout_v1_len..]) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+    }
+
+    // 3. Short metrics_size (< cmetrics_v1_len) fails STATUS_LIMIT; v1 metrics_size ignores extents hook.
+    {
+        var runs: [8]CRun = undefined;
+        var rules: [8]CRuleV2 = undefined;
+        var glyphs: [32]u16 = undefined;
+        var out_bad: CLayout = undefined;
+        const src = "x";
+        try std.testing.expectEqual(STATUS_LIMIT, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, cmetrics_v1_len - 1, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, null, &out_bad, @sizeOf(CLayout)));
+        try std.testing.expectEqual(ERR_LIMIT, out_bad.err_code);
+
+        // Passing v1 metrics_size ignores `extents` (falls back to 700/250 vs 900/300).
+        var out_v1m: CLayout = undefined;
+        var out_fullm: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, cmetrics_v1_len, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, null, &out_v1m, @sizeOf(CLayout)));
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), &runs, runs.len, @sizeOf(CRun), &rules, rules.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, null, &out_fullm, @sizeOf(CLayout)));
+        try std.testing.expect(out_v1m.height_above != out_fullm.height_above);
+    }
+
+    // 4. Rule v2 negotiates color (`\colorbox`) and diag+thick (`\xcancel`),
+    //    while v1 rule stride skips diag rules.
+    {
+        const src = "\\colorbox{red}{x}+\\xcancel{y}";
+        var runs: [16]CRun = undefined;
+        var rules_v2: [16]CRuleV2 = undefined;
+        var rules_v1: [16]CRule = undefined;
+        var glyphs: [64]u16 = undefined;
+        var ng_probe: usize = 0;
+        var out_probe: CLayout = undefined;
+        // Sizing probe with v2 rule stride reports exact runs, rules (including diags), and glyphs.
+        try std.testing.expectEqual(STATUS_NO_SPACE, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), null, 0, @sizeOf(CRun), null, 0, @sizeOf(CRuleV2), null, 0, &ng_probe, &out_probe, @sizeOf(CLayout)));
+        try std.testing.expect(ng_probe > 0);
+        try std.testing.expect(out_probe.nrules >= 3);
+
+        var ng_ok: usize = 0;
+        var out_v2: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), &runs, runs.len, @sizeOf(CRun), &rules_v2, rules_v2.len, @sizeOf(CRuleV2), &glyphs, glyphs.len, &ng_ok, &out_v2, @sizeOf(CLayout)));
+        try std.testing.expectEqual(ng_probe, ng_ok);
+        try std.testing.expectEqual(out_probe.nrules, out_v2.nrules);
+        var saw_red = false;
+        var saw_up = false;
+        var saw_down = false;
+        for (rules_v2[0..out_v2.nrules]) |r| {
+            if (r.color == 0xFF0000FF) saw_red = true;
+            if (r.diag == 1 and r.thick > 0) saw_up = true;
+            if (r.diag == 2 and r.thick > 0) saw_down = true;
+        }
+        try std.testing.expect(saw_red and saw_up and saw_down);
+
+        // With v1 rule stride, the two diagonal strikes are skipped.
+        var out_v1: CLayout = undefined;
+        try std.testing.expectEqual(STATUS_OK, zatex_layout_utf8_v2(src.ptr, src.len, false, &m, @sizeOf(CMetrics), &runs, runs.len, @sizeOf(CRun), &rules_v1, rules_v1.len, @sizeOf(CRule), &glyphs, glyphs.len, null, &out_v1, @sizeOf(CLayout)));
+        try std.testing.expectEqual(out_v2.nrules - 2, out_v1.nrules);
+    }
+}
+
+test "cabi pinned struct sizes and offsets match zatex.h contract (issue 11)" {
+    // The core `zatex` module is strictly zero-libc, so `@cImport` of
+    // `zatex.h` runs in `fileprovider_c.zig` (part of `zig build test`)
+    // and asserts the exact same sizes and offsets from Clang's view.
+    comptime {
+        std.debug.assert(@sizeOf(CExtents) == 8);
+        std.debug.assert(@offsetOf(CExtents, "ha") == 0);
+        std.debug.assert(@offsetOf(CExtents, "db") == 4);
+
+        std.debug.assert(@sizeOf(CInkBox) == 16);
+        std.debug.assert(@offsetOf(CInkBox, "x0") == 0);
+        std.debug.assert(@offsetOf(CInkBox, "y0") == 4);
+        std.debug.assert(@offsetOf(CInkBox, "x1") == 8);
+        std.debug.assert(@offsetOf(CInkBox, "y1") == 12);
+
+        const psz = @sizeOf(?*const anyopaque);
+        std.debug.assert(@sizeOf(CMetrics) == 9 * psz);
+        std.debug.assert(cmetrics_v1_len == 4 * psz);
+
+        std.debug.assert(@sizeOf(CRunV1) == 20);
+        std.debug.assert(@sizeOf(CRun) == 32);
+        std.debug.assert(@offsetOf(CRun, "x_scale") == 20);
+        std.debug.assert(@offsetOf(CRun, "color") == 24);
+        std.debug.assert(@offsetOf(CRun, "x_shear") == 28);
+        std.debug.assert(@offsetOf(CRun, "mirrored") == 30);
+
+        std.debug.assert(@sizeOf(CRule) == 16);
+        std.debug.assert(@sizeOf(CRuleV2) == 28);
+        std.debug.assert(@offsetOf(CRuleV2, "color") == 16);
+        std.debug.assert(@offsetOf(CRuleV2, "thick") == 20);
+        std.debug.assert(@offsetOf(CRuleV2, "diag") == 24);
+
+        std.debug.assert(clayout_v1_len == 28);
+        std.debug.assert(@offsetOf(CLayout, "width") == 0);
+        std.debug.assert(@offsetOf(CLayout, "height_above") == 4);
+        std.debug.assert(@offsetOf(CLayout, "depth_below") == 8);
+        std.debug.assert(@offsetOf(CLayout, "nruns") == 12);
+        std.debug.assert(@offsetOf(CLayout, "nrules") == 16);
+        std.debug.assert(@offsetOf(CLayout, "status") == 20);
+        std.debug.assert(@offsetOf(CLayout, "err_offset") == 24);
+    }
 }
 
 // NOTE (issues #275): the release-docs agreement guard (workflow

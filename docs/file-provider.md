@@ -34,7 +34,7 @@ const prov = fp.provider();
 const layout = try zatex.layoutFull(src, .{}, prov, &runs, &rules, &glyphs);
 ```
 
-Semantics, pinned by tests in `src/fileprovider.zig`:
+Semantics, pinned by tests in `packages/zatex/src/fileprovider.zig`:
 
 - **Advances are hmtx bit-for-bit**, including 0 for zero-width
   glyphs. There is no fallback: a CoreText-style "advance lookup

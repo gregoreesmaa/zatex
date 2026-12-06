@@ -64,7 +64,7 @@ pub const FileProvider = struct {
     /// ink/extents from the same `cff` conversion the software backend
     /// draws with. Every optional hook is filled — the core always
     /// takes its ink-centering path, never the v3 fallback.
-    pub fn provider(self: *FileProvider) contract.MetricsProvider {
+    pub fn provider(self: *const FileProvider) contract.MetricsProvider {
         return .{
             .ctx = @ptrCast(self),
             .glyphId = gid,
@@ -92,24 +92,32 @@ pub const FileProvider = struct {
         return self.stack.italicFor(unified);
     }
 
-    /// Outline ink box at 1000 units, y up, unclipped — or all zeros
-    /// when the file has no CFF table or the glyph draws nothing (the
-    /// core treats all-zeros as absent, exact v3 behavior).
+    /// Outline ink box at 1000 units, y up, unclipped — tries CFF
+    /// outlines first, then TrueType `glyf` header bounds, or all zeros
+    /// when the file has neither or the glyph draws nothing (the core
+    /// treats all-zeros as absent, exact v3 behavior).
     pub fn inkBoundsFor(self: *const FileProvider, unified: u16) [4]i32 {
         const r = self.stack.faceOf(unified) orelse return .{ 0, 0, 0, 0 };
-        const cf = self.outlines orelse return .{ 0, 0, 0, 0 };
-        var scratch: [512]cff.Seg = undefined;
-        return cff.inkBounds1000(&cf, self.stack.faces[r.index].font.upm, r.gid, &scratch);
+        if (self.outlines) |*cf| {
+            var scratch: [512]cff.Seg = undefined;
+            return cff.inkBounds1000(cf, self.stack.faces[r.index].font.upm, r.gid, &scratch);
+        }
+        return otmath.glyfBounds(self.stack.faces[r.index].font, r.gid) catch .{ 0, 0, 0, 0 };
     }
 
-    /// Outline extents at 1000 units — or the legacy 700/250 constant
-    /// when the file has no CFF table (same fallback the core applies
-    /// when the hook is null, so non-CFF fonts keep v3 geometry).
+    /// Outline extents at 1000 units — tries CFF outlines first, then
+    /// TrueType `glyf` header bounds, or the legacy 700/250 constant
+    /// when the file has neither (same fallback the core applies when
+    /// the hook is null, so outline-less fonts keep v3 geometry).
     pub fn extentsFor(self: *const FileProvider, unified: u16) [2]i32 {
         const r = self.stack.faceOf(unified) orelse return .{ 700, 250 };
-        const cf = self.outlines orelse return .{ 700, 250 };
-        var scratch: [512]cff.Seg = undefined;
-        return cff.extents1000(&cf, self.stack.faces[r.index].font.upm, r.gid, &scratch);
+        if (self.outlines) |*cf| {
+            var scratch: [512]cff.Seg = undefined;
+            return cff.extents1000(cf, self.stack.faces[r.index].font.upm, r.gid, &scratch);
+        }
+        const b = otmath.glyfBounds(self.stack.faces[r.index].font, r.gid) catch return .{ 700, 250 };
+        if (b[0] == 0 and b[1] == 0 and b[2] == 0 and b[3] == 0) return .{ 0, 0 };
+        return .{ @max(@as(i32, 0), b[3]), @max(@as(i32, 0), -b[1]) };
     }
 
     fn gid(ctx: *const anyopaque, font_id: u16, cp: u21) u16 {
@@ -461,6 +469,108 @@ test "fileprovider without CFF degrades to v3 geometry" {
     // No MATH table either: rules fall back, hooks stay total.
     try std.testing.expectEqual(@as(i32, 40), prov.ruleThickness(prov.ctx, 0, .fraction_bar));
     try std.testing.expectEqual(@as(i32, 0), prov.italicCorrection.?(prov.ctx, 0, 3));
+}
+
+test "fileprovider TrueType glyf fallback gives real ink and extents" {
+    var f = PlainFixture{};
+    f.w32(0x00010000);
+    f.w16(7);
+    f.w16(0);
+    f.w16(0);
+    f.w16(0);
+    const dir_at = f.pos;
+    const tags = [_]u32{
+        0x68656164, // head
+        0x6D617870, // maxp
+        0x636D6170, // cmap
+        0x686D7478, // hmtx
+        0x68686561, // hhea
+        0x6C6F6361, // loca
+        0x676C7966, // glyf
+    };
+    for (tags) |t| {
+        f.w32(t);
+        f.w32(0);
+        f.w32(0);
+        f.w32(0);
+    }
+    var starts: [7]usize = .{0} ** 7;
+    var lens: [7]usize = .{0} ** 7;
+    // head: upm=2048 at +18, indexToLocFormat=0 at +50.
+    starts[0] = f.pos;
+    for (0..9) |_| f.w16(0);
+    f.w16(2048);
+    for (0..17) |_| f.w16(0);
+    lens[0] = f.pos - starts[0];
+    // maxp: 2 glyphs.
+    starts[1] = f.pos;
+    f.w32(0);
+    f.w16(2);
+    lens[1] = f.pos - starts[1];
+    // cmap: (3,10) -> format12 ['A'..'A'] -> gid 1.
+    starts[2] = f.pos;
+    f.w16(0);
+    f.w16(1);
+    f.w16(3);
+    f.w16(10);
+    f.w32(12);
+    f.w16(12);
+    f.w16(0);
+    f.w32(28);
+    f.w32(0);
+    f.w32(1);
+    f.w32('A');
+    f.w32('A');
+    f.w32(1);
+    lens[2] = f.pos - starts[2];
+    // hmtx: 2 advances.
+    starts[3] = f.pos;
+    f.w16(1024);
+    f.w16(0);
+    f.w16(1200);
+    f.w16(0);
+    lens[3] = f.pos - starts[3];
+    // hhea: 2 hmetrics.
+    starts[4] = f.pos;
+    for (0..17) |_| f.w16(0);
+    f.w16(2);
+    lens[4] = f.pos - starts[4];
+    // loca (short): gid 0 empty [0, 0], gid 1 [0, 12]
+    starts[5] = f.pos;
+    f.w16(0);
+    f.w16(0);
+    f.w16(6);
+    lens[5] = f.pos - starts[5];
+    // glyf: gid 1 bbox [-204, -512, 1024, 1536] -> 1000-em [-99, -250, 500, 750]
+    starts[6] = f.pos;
+    f.w16(1);
+    f.w16(@bitCast(@as(i16, -204)));
+    f.w16(@bitCast(@as(i16, -512)));
+    f.w16(@bitCast(@as(i16, 1024)));
+    f.w16(@bitCast(@as(i16, 1536)));
+    f.w16(0);
+    lens[6] = f.pos - starts[6];
+    for (0..7) |k| {
+        const at = dir_at + k * 16 + 8;
+        f.buf[at] = @intCast(starts[k] >> 24);
+        f.buf[at + 1] = @intCast((starts[k] >> 16) & 0xFF);
+        f.buf[at + 2] = @intCast((starts[k] >> 8) & 0xFF);
+        f.buf[at + 3] = @intCast(starts[k] & 0xFF);
+        const ln = dir_at + k * 16 + 12;
+        f.buf[ln] = @intCast(lens[k] >> 24);
+        f.buf[ln + 1] = @intCast((lens[k] >> 16) & 0xFF);
+        f.buf[ln + 2] = @intCast((lens[k] >> 8) & 0xFF);
+        f.buf[ln + 3] = @intCast(lens[k] & 0xFF);
+    }
+    const fp = try FileProvider.init(f.bytes());
+    const prov = fp.provider();
+    const g = prov.glyphId(prov.ctx, 0, 'A');
+    try std.testing.expectEqual(@as(u16, 1), g);
+    try std.testing.expectEqual([4]i32{ -99, -250, 500, 750 }, prov.inkBounds.?(prov.ctx, 0, g));
+    try std.testing.expectEqual([2]i32{ 750, 250 }, prov.extents.?(prov.ctx, 0, g));
+    // Empty glyph (gid 0) reports zeros for both ink and extents.
+    try std.testing.expectEqual([4]i32{ 0, 0, 0, 0 }, prov.inkBounds.?(prov.ctx, 0, 0));
+    try std.testing.expectEqual([2]i32{ 0, 0 }, prov.extents.?(prov.ctx, 0, 0));
 }
 
 // NULL-derivation proof (issue #206): extents are the vertical

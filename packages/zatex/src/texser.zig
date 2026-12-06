@@ -748,7 +748,11 @@ const Walker = struct {
             try self.cmd("|");
             return;
         }
-        try self.cmd(symbols.commandFor(cp) orelse return error.Unsupported);
+        if (symbols.commandFor(cp)) |name| {
+            try self.cmd(name);
+            return;
+        }
+        try self.putCp(cp);
     }
 
     fn primes(self: *Walker, id: parse.Idx) contract.LayoutError!void {
@@ -1122,6 +1126,7 @@ test "serializer: exact canonical spellings" {
         .{ "\\fbox{Hi}", "\\fbox{Hi}" },
         .{ "\\begin{matrix}a\\\\[6pt]b\\end{matrix}", "\\begin{matrix}a\\\\[0.600em]b\\end{matrix}" },
         .{ "a\\\\[6pt]b", "a\\\\[0.600em]b" },
+        .{ "é", "é" },
     };
     for (cases) |c| {
         const got = try serialize(c[0], false, &out);

@@ -16,16 +16,26 @@
 //!   fixed 3-run / 1-rule / 5-glyph layout. One run carries a
 //!   non-identity `x_scale` and one a non-ambient `color`, so hosts
 //!   can observe tail delivery through `_ex`.
-//! - `__ZATEX_TD_NOSPACE__` → STATUS_NO_SPACE with `nruns`/`nrules`
-//!   needs (buffers untouched), modelling a layable formula that
-//!   needs bigger caller buffers.
-//! - `__ZATEX_TD_LIMIT__` → STATUS_LIMIT with over-ceiling needs
-//!   (buffers untouched), modelling a request even maximum buffers
-//!   cannot satisfy.
-//! - `__ZATEX_TD_BAD__` → STATUS_INVALID with `err_offset` 5 and a
-//!   static message, modelling a bad-input fallback.
-//! - Anything else → STATUS_INVALID, offset 0 (explicitness: the
-//!   double only speaks its script).
+//! - `__ZATEX_TD_NOSPACE__` → STATUS_NO_SPACE (`ERR_OVERFLOW_RUNS`)
+//!   with `nruns`/`nrules` needs (buffers untouched), modelling a
+//!   layable formula that needs bigger caller buffers.
+//! - `__ZATEX_TD_ERR_GLYPHS__` → STATUS_NO_SPACE (`ERR_OVERFLOW_GLYPHS`)
+//!   with `nruns`/`nrules` needs (buffers untouched), modelling a short
+//!   caller glyph buffer.
+//! - `__ZATEX_TD_ERR_NO_SPACE__` → STATUS_NO_SPACE (`ERR_NO_SPACE`)
+//!   with zeroed counts (buffers untouched), modelling unretryable
+//!   engine-pool exhaustion.
+//! - `__ZATEX_TD_LIMIT__` → STATUS_LIMIT (`ERR_LIMIT`) with
+//!   over-ceiling needs (buffers untouched), modelling a request even
+//!   maximum buffers cannot satisfy.
+//! - `__ZATEX_TD_BAD__` → STATUS_INVALID (`ERR_BAD_TEX`) with
+//!   `err_offset` 5 and a static message, modelling a bad-input
+//!   fallback.
+//! - `__ZATEX_TD_ERR_UNSUPPORTED__` → STATUS_UNSUPPORTED
+//!   (`ERR_UNSUPPORTED_CMD`) with `err_offset` 0 and a static message,
+//!   modelling an unsupported-command fallback.
+//! - Anything else → STATUS_INVALID (`ERR_BAD_TEX`), offset 0
+//!   (explicitness: the double only speaks its script).
 //!
 //! Shapes mirror the real engine where hosts can observe them: null
 //! `out` returns NO_SPACE, null metrics/source returns NO_SPACE with
@@ -99,6 +109,7 @@ pub const CLayout = extern struct {
     err_offset: u32,
     err_msg: ?[*]const u8 = null,
     err_msg_len: usize = 0,
+    err_code: i32 = 0,
 };
 
 pub const STATUS_OK: i32 = 0;
@@ -110,9 +121,22 @@ pub const STATUS_EXPANSION_LIMIT: i32 = 5;
 pub const STATUS_NO_SPACE: i32 = 6;
 pub const STATUS_LIMIT: i32 = 7;
 
+pub const ERR_OK: i32 = 0;
+pub const ERR_BAD_TEX: i32 = 1;
+pub const ERR_UNSUPPORTED_CMD: i32 = 2;
+pub const ERR_TOO_DEEP: i32 = 3;
+pub const ERR_OVERFLOW_INPUT: i32 = 4;
+pub const ERR_EXPANSION_LIMIT: i32 = 5;
+pub const ERR_OVERFLOW_RUNS: i32 = 6;
+pub const ERR_OVERFLOW_RULES: i32 = 7;
+pub const ERR_OVERFLOW_GLYPHS: i32 = 8;
+pub const ERR_NO_SPACE: i32 = 9;
+pub const ERR_LIMIT: i32 = 10;
+
 pub const CAP_X_SCALE: u32 = 1 << 0;
 pub const CAP_RUN_COLOR: u32 = 1 << 1;
 pub const CAP_NEED_COUNTS: u32 = 1 << 2;
+pub const CAP_ERR_CODE: u32 = 1 << 3;
 
 pub const crun_v1_len: usize = 20;
 pub const crun_xscale_off: usize = 20;
@@ -125,12 +149,16 @@ pub const max_input_len: usize = 65536;
 // Script inputs (mirrored in `zatex_testdouble.h` — update both).
 pub const script_hello: []const u8 = "\\frac{a}{b}+x^2";
 pub const script_nospace: []const u8 = "__ZATEX_TD_NOSPACE__";
+pub const script_err_glyphs: []const u8 = "__ZATEX_TD_ERR_GLYPHS__";
+pub const script_err_no_space: []const u8 = "__ZATEX_TD_ERR_NO_SPACE__";
 pub const script_limit: []const u8 = "__ZATEX_TD_LIMIT__";
 pub const script_bad: []const u8 = "__ZATEX_TD_BAD__";
+pub const script_err_unsupported: []const u8 = "__ZATEX_TD_ERR_UNSUPPORTED__";
 
 // File-scope statics: the message pointers outlive the call
 // unconditionally (same contract as the engine's `Diag.message`).
 const msg_bad: []const u8 = "test-double: forced bad input";
+const msg_unsupported: []const u8 = "test-double: forced unsupported command";
 const msg_unknown: []const u8 = "test-double: unknown script (use ZATEX_TD_* sentinels)";
 const conform_diag: []const u8 = "test-double: scripted conform diagnostic\n";
 
@@ -180,36 +208,62 @@ fn layoutImpl(
         .err_offset = 0,
         .err_msg = null,
         .err_msg_len = 0,
+        .err_code = ERR_NO_SPACE,
     };
     const m = metrics orelse return STATUS_NO_SPACE;
     _ = m; // scripted: hooks are never called (NULL hooks are fine).
     if (src_len > max_input_len) {
         out.status = STATUS_TOO_LONG;
+        out.err_code = ERR_OVERFLOW_INPUT;
         return out.status;
     }
     const src = (src_ptr orelse return STATUS_NO_SPACE)[0..src_len];
 
     if (std.mem.eql(u8, src, script_nospace)) {
         out.status = STATUS_NO_SPACE;
+        out.err_code = ERR_OVERFLOW_RUNS;
         out.nruns = nospace_runs;
         out.nrules = nospace_rules;
         return out.status;
     }
+    if (std.mem.eql(u8, src, script_err_glyphs)) {
+        out.status = STATUS_NO_SPACE;
+        out.err_code = ERR_OVERFLOW_GLYPHS;
+        out.nruns = nospace_runs;
+        out.nrules = nospace_rules;
+        return out.status;
+    }
+    if (std.mem.eql(u8, src, script_err_no_space)) {
+        out.status = STATUS_NO_SPACE;
+        out.err_code = ERR_NO_SPACE;
+        return out.status;
+    }
     if (std.mem.eql(u8, src, script_limit)) {
         out.status = STATUS_LIMIT;
+        out.err_code = ERR_LIMIT;
         out.nruns = limit_runs;
         out.nrules = limit_rules;
         return out.status;
     }
     if (std.mem.eql(u8, src, script_bad)) {
         out.status = STATUS_INVALID;
+        out.err_code = ERR_BAD_TEX;
         out.err_offset = 5;
         out.err_msg = msg_bad.ptr;
         out.err_msg_len = msg_bad.len;
         return out.status;
     }
+    if (std.mem.eql(u8, src, script_err_unsupported)) {
+        out.status = STATUS_UNSUPPORTED;
+        out.err_code = ERR_UNSUPPORTED_CMD;
+        out.err_offset = 0;
+        out.err_msg = msg_unsupported.ptr;
+        out.err_msg_len = msg_unsupported.len;
+        return out.status;
+    }
     if (!std.mem.eql(u8, src, script_hello)) {
         out.status = STATUS_INVALID;
+        out.err_code = ERR_BAD_TEX;
         out.err_offset = 0;
         out.err_msg = msg_unknown.ptr;
         out.err_msg_len = msg_unknown.len;
@@ -228,6 +282,18 @@ fn layoutImpl(
         out.status = if (probe or short) STATUS_NO_SPACE else STATUS_LIMIT;
         out.nruns = need_runs;
         out.nrules = need_rules;
+        if (probe or short) {
+            const runs_short = runs_ptr == null or need_runs > runs_cap;
+            const rules_short = rules_ptr == null or need_rules > rules_cap;
+            out.err_code = if (runs_short)
+                ERR_OVERFLOW_RUNS
+            else if (rules_short)
+                ERR_OVERFLOW_RULES
+            else
+                ERR_OVERFLOW_GLYPHS;
+        } else {
+            out.err_code = ERR_LIMIT;
+        }
         return out.status;
     }
     const runs_base: [*]u8 = @ptrCast(runs_ptr.?);
@@ -256,6 +322,7 @@ fn layoutImpl(
         .err_offset = 0,
         .err_msg = null,
         .err_msg_len = 0,
+        .err_code = ERR_OK,
     };
     return STATUS_OK;
 }
@@ -296,7 +363,7 @@ export fn zatex_layout_utf8_ex(
 }
 
 export fn zatex_capabilities() u32 {
-    return CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS;
+    return CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE;
 }
 
 export fn zatex_version() u32 {
@@ -338,6 +405,11 @@ test "test-double stub matches the frozen ABI shapes" {
         std.debug.assert(crun_v1_len == 20);
         std.debug.assert(crun_xscale_off == 20 and crun_xscale_end == 22);
         std.debug.assert(crun_color_off == 24 and crun_color_end == 28);
+        std.debug.assert(@offsetOf(CLayout, "err_code") == @offsetOf(CLayout, "err_msg_len") + @sizeOf(usize));
+        if (@sizeOf(usize) == 8) {
+            std.debug.assert(@offsetOf(CLayout, "err_code") == 48);
+            std.debug.assert(@sizeOf(CLayout) == 56);
+        }
     }
 }
 
@@ -349,6 +421,7 @@ test "test-double hello formula lays out fixed runs/rules" {
     const st = zatex_layout_utf8_ex(script_hello.ptr, script_hello.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out);
     try std.testing.expectEqual(STATUS_OK, st);
     try std.testing.expectEqual(STATUS_OK, out.status);
+    try std.testing.expectEqual(ERR_OK, out.err_code);
     try std.testing.expectEqual(hello_width, out.width);
     try std.testing.expectEqual(hello_above, out.height_above);
     try std.testing.expectEqual(hello_below, out.depth_below);
@@ -403,6 +476,7 @@ test "test-double forced no_space carries needs, buffers untouched" {
     const st = zatex_layout_utf8_ex(script_nospace.ptr, script_nospace.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out);
     try std.testing.expectEqual(STATUS_NO_SPACE, st);
     try std.testing.expectEqual(STATUS_NO_SPACE, out.status);
+    try std.testing.expectEqual(ERR_OVERFLOW_RUNS, out.err_code);
     try std.testing.expectEqual(nospace_runs, out.nruns);
     try std.testing.expectEqual(nospace_rules, out.nrules);
     try std.testing.expect(out.nruns > 0 and out.nrules > 0);
@@ -419,6 +493,7 @@ test "test-double forced limit carries over-ceiling needs" {
     const st = zatex_layout_utf8_ex(script_limit.ptr, script_limit.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out);
     try std.testing.expectEqual(STATUS_LIMIT, st);
     try std.testing.expectEqual(STATUS_LIMIT, out.status);
+    try std.testing.expectEqual(ERR_LIMIT, out.err_code);
     // Over the 256-run / 64-rule engine ceilings: even maximum
     // buffers cannot succeed, so the host must fail with a message.
     try std.testing.expect(out.nruns > 256);
@@ -433,6 +508,7 @@ test "test-double forced bad input carries err_offset and message" {
     const st = zatex_layout_utf8_ex(script_bad.ptr, script_bad.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out);
     try std.testing.expectEqual(STATUS_INVALID, st);
     try std.testing.expectEqual(STATUS_INVALID, out.status);
+    try std.testing.expectEqual(ERR_BAD_TEX, out.err_code);
     try std.testing.expectEqual(@as(u32, 5), out.err_offset);
     try std.testing.expect(out.err_msg_len > 0);
     const msg = out.err_msg.?[0..out.err_msg_len];
@@ -468,8 +544,38 @@ test "test-double unknown input is invalid, short buffers report needs" {
     for (raw) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
 }
 
+test "test-double scripted err_code branches" {
+    var runs: [8]CRun = undefined;
+    var rules: [4]CRule = undefined;
+    var glyphs: [16]u16 = undefined;
+
+    // Unretryable pool exhaustion: STATUS_NO_SPACE + ERR_NO_SPACE, zeroed needs.
+    var out_pool: CLayout = undefined;
+    const st_pool = zatex_layout_utf8_ex(script_err_no_space.ptr, script_err_no_space.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out_pool);
+    try std.testing.expectEqual(STATUS_NO_SPACE, st_pool);
+    try std.testing.expectEqual(ERR_NO_SPACE, out_pool.err_code);
+    try std.testing.expectEqual(@as(u32, 0), out_pool.nruns);
+    try std.testing.expectEqual(@as(u32, 0), out_pool.nrules);
+
+    // Retryable glyph buffer short: STATUS_NO_SPACE + ERR_OVERFLOW_GLYPHS, needs populated.
+    var out_glyphs: CLayout = undefined;
+    const st_glyphs = zatex_layout_utf8_ex(script_err_glyphs.ptr, script_err_glyphs.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out_glyphs);
+    try std.testing.expectEqual(STATUS_NO_SPACE, st_glyphs);
+    try std.testing.expectEqual(ERR_OVERFLOW_GLYPHS, out_glyphs.err_code);
+    try std.testing.expectEqual(nospace_runs, out_glyphs.nruns);
+    try std.testing.expectEqual(nospace_rules, out_glyphs.nrules);
+
+    // Unsupported command fallback: STATUS_UNSUPPORTED + ERR_UNSUPPORTED_CMD.
+    var out_unsup: CLayout = undefined;
+    const st_unsup = zatex_layout_utf8_ex(script_err_unsupported.ptr, script_err_unsupported.len, false, &td_metrics, &runs, runs.len, @sizeOf(CRun), &rules, rules.len, &glyphs, glyphs.len, &out_unsup);
+    try std.testing.expectEqual(STATUS_UNSUPPORTED, st_unsup);
+    try std.testing.expectEqual(ERR_UNSUPPORTED_CMD, out_unsup.err_code);
+    try std.testing.expect(out_unsup.err_msg_len > 0);
+    try std.testing.expectEqualSlices(u8, msg_unsupported, out_unsup.err_msg.?[0..out_unsup.err_msg_len]);
+}
+
 test "test-double capabilities, version, and conform scripts" {
-    try std.testing.expectEqual(CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS, zatex_capabilities());
+    try std.testing.expectEqual(CAP_X_SCALE | CAP_RUN_COLOR | CAP_NEED_COUNTS | CAP_ERR_CODE, zatex_capabilities());
     try std.testing.expectEqual(@as(u32, 0), zatex_version());
     var buf: [256]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), zatex_conform_metrics(&td_metrics, 0, &buf, buf.len));

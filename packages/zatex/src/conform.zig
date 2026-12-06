@@ -415,7 +415,7 @@ fn smoke(w: *Writer, prov: contract.MetricsProvider) void {
     };
 
     const tall = layoutOne(
-        "\\\\left(\\\\frac{\\\\frac{a}{b}}{\\\\frac{c}{d}}\\\\right)",
+        "\\left(\\frac{\\frac{a}{b}}{\\frac{c}{d}}\\right)",
         .{ .display_mode = true },
         prov,
         &runs,
@@ -472,6 +472,7 @@ const StubKind = enum {
     zero_italic,
     zero_advance_500,
     null_ink,
+    no_tall_fence,
 };
 
 /// Dense test gids: corpus codepoints map to 1..N (exactly
@@ -531,11 +532,13 @@ const Stub = struct {
     }
 
     fn variant(ctx: *const anyopaque, font: u16, glyph: u16, min_height: i32) u16 {
-        _ = ctx;
+        const s: *const Stub = @ptrCast(@alignCast(ctx));
         _ = font;
-        _ = min_height;
         // The paren grows; everything else is already tall enough.
-        if (glyph == gidFor(variant_cp)) return glyph + 1000;
+        if (glyph == gidFor(variant_cp)) {
+            if (s.kind == .no_tall_fence and min_height < variant_height) return glyph;
+            return glyph + 1000;
+        }
         return glyph;
     }
 
@@ -621,4 +624,12 @@ test "conform: NULL ink hook fails named" {
     const r = checkText(&s, 0, &buf);
     try std.testing.expect(r.n > 0);
     try std.testing.expect(std.mem.indexOf(u8, r.text, "ink hook: NULL (want ink boxes)") != null);
+}
+
+test "conform: non-growing tall fence fails named" {
+    var s = Stub{ .kind = .no_tall_fence };
+    var buf: [4096]u8 = undefined;
+    const r = checkText(&s, 0, &buf);
+    try std.testing.expect(r.n > 0);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "layout tall-fence: no variant growth") != null);
 }

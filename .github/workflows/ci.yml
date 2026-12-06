@@ -31,6 +31,169 @@ jobs:
       - name: Dist closure audit (no test-only symbols, issue #288)
         run: tools/check_dist_closure.sh
 
+  # Native Linux test suite + C ABI smoke test (issue #15): runs
+  # `zig build test` across all 4 packages and compiles+runs a minimal
+  # C host against the built `libzatex.a`.
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Run core tests (incl. pinned-KaTeX sweep)
+        working-directory: packages/zatex
+        run: zig build test --summary all
+      - name: Run zatex-mathml tests
+        working-directory: packages/zatex-mathml
+        run: zig build test --summary all
+      - name: Run zatex-svg tests
+        working-directory: packages/zatex-svg
+        run: zig build test --summary all
+      - name: Run zatex-png tests
+        working-directory: packages/zatex-png
+        run: zig build test --summary all
+      - name: Build libzatex and run C ABI smoke test
+        working-directory: packages/zatex
+        run: |
+          zig build
+          cat <<'EOF' > zig-out/cabi_smoke.c
+          #include <stdio.h>
+          #include <string.h>
+          #include "zatex.h"
+
+          static uint16_t stub_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
+              (void)ctx; (void)font;
+              return (uint16_t)(cp & 0xFFFFu);
+          }
+          static int32_t stub_advance(const void *ctx, uint16_t font, uint16_t glyph) {
+              (void)ctx; (void)font; (void)glyph;
+              return 500;
+          }
+          static int32_t stub_rule_thickness(const void *ctx, uint16_t font, uint32_t kind) {
+              (void)ctx; (void)font; (void)kind;
+              return 40;
+          }
+
+          int main(void) {
+              uint32_t ver = zatex_version();
+              uint32_t caps = zatex_capabilities();
+              if ((caps & ZATEX_CAP_X_SCALE) == 0) {
+                  fprintf(stderr, "missing ZATEX_CAP_X_SCALE (caps=0x%x)\n", caps);
+                  return 1;
+              }
+              zatex_metrics_t m;
+              memset(&m, 0, sizeof(m));
+              m.glyph_id = stub_glyph_id;
+              m.advance = stub_advance;
+              m.rule_thickness = stub_rule_thickness;
+
+              zatex_run_t runs[64];
+              zatex_rule_t rules[16];
+              uint16_t glyphs[256];
+              zatex_layout_t out;
+              memset(&out, 0, sizeof(out));
+
+              const char *tex = "\\frac{a}{b}+x^2";
+              int32_t rc = zatex_layout_utf8_ex(
+                  tex, strlen(tex), true, &m,
+                  runs, 64, sizeof(runs[0]),
+                  rules, 16, glyphs, 256, &out);
+              if (rc != 0 || out.status != 0 || out.width == 0 || out.nruns == 0 || out.nrules == 0) {
+                  fprintf(stderr, "cabi smoke failed: rc=%d status=%d width=%u runs=%u rules=%u\n",
+                          rc, out.status, out.width, out.nruns, out.nrules);
+                  return 1;
+              }
+              printf("cabi smoke OK: version=0x%08x caps=0x%x width=%u runs=%u rules=%u\n",
+                     ver, caps, out.width, out.nruns, out.nrules);
+              return 0;
+          }
+          EOF
+          zig cc -O2 -std=c11 -Wall -Wextra -Isrc zig-out/cabi_smoke.c zig-out/lib/libzatex.a -o zig-out/cabi_smoke
+          ./zig-out/cabi_smoke
+
+  # Native Windows test suite + C ABI smoke test (issue #15): runs
+  # `zig build test` across all 4 packages and compiles+runs a minimal
+  # C host against the built `zatex_static.lib`.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Run core tests (incl. pinned-KaTeX sweep)
+        working-directory: packages/zatex
+        run: zig build test --summary all
+      - name: Run zatex-mathml tests
+        working-directory: packages/zatex-mathml
+        run: zig build test --summary all
+      - name: Run zatex-svg tests
+        working-directory: packages/zatex-svg
+        run: zig build test --summary all
+      - name: Run zatex-png tests
+        working-directory: packages/zatex-png
+        run: zig build test --summary all
+      - name: Build libzatex and run C ABI smoke test
+        working-directory: packages/zatex
+        shell: bash
+        run: |
+          zig build
+          cat <<'EOF' > zig-out/cabi_smoke.c
+          #include <stdio.h>
+          #include <string.h>
+          #include "zatex.h"
+
+          static uint16_t stub_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
+              (void)ctx; (void)font;
+              return (uint16_t)(cp & 0xFFFFu);
+          }
+          static int32_t stub_advance(const void *ctx, uint16_t font, uint16_t glyph) {
+              (void)ctx; (void)font; (void)glyph;
+              return 500;
+          }
+          static int32_t stub_rule_thickness(const void *ctx, uint16_t font, uint32_t kind) {
+              (void)ctx; (void)font; (void)kind;
+              return 40;
+          }
+
+          int main(void) {
+              uint32_t ver = zatex_version();
+              uint32_t caps = zatex_capabilities();
+              if ((caps & ZATEX_CAP_X_SCALE) == 0) {
+                  fprintf(stderr, "missing ZATEX_CAP_X_SCALE (caps=0x%x)\n", caps);
+                  return 1;
+              }
+              zatex_metrics_t m;
+              memset(&m, 0, sizeof(m));
+              m.glyph_id = stub_glyph_id;
+              m.advance = stub_advance;
+              m.rule_thickness = stub_rule_thickness;
+
+              zatex_run_t runs[64];
+              zatex_rule_t rules[16];
+              uint16_t glyphs[256];
+              zatex_layout_t out;
+              memset(&out, 0, sizeof(out));
+
+              const char *tex = "\\frac{a}{b}+x^2";
+              int32_t rc = zatex_layout_utf8_ex(
+                  tex, strlen(tex), true, &m,
+                  runs, 64, sizeof(runs[0]),
+                  rules, 16, glyphs, 256, &out);
+              if (rc != 0 || out.status != 0 || out.width == 0 || out.nruns == 0 || out.nrules == 0) {
+                  fprintf(stderr, "cabi smoke failed: rc=%d status=%d width=%u runs=%u rules=%u\n",
+                          rc, out.status, out.width, out.nruns, out.nrules);
+                  return 1;
+              }
+              printf("cabi smoke OK: version=0x%08x caps=0x%x width=%u runs=%u rules=%u\n",
+                     ver, caps, out.width, out.nruns, out.nrules);
+              return 0;
+          }
+          EOF
+          zig cc -O2 -std=c11 -Wall -Wextra -Isrc zig-out/cabi_smoke.c zig-out/lib/zatex_static.lib -o zig-out/cabi_smoke.exe
+          ./zig-out/cabi_smoke.exe
+
   # Host-facing tooling (issues #252/#256/#257/#258/#264/#274):
   # the C example builds and runs, the inspector dumps real
   # geometry, the test double answers its scripts, and the

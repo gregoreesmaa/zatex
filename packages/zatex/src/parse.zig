@@ -179,7 +179,7 @@ pub const Tok = struct {
     pos: u32 = 0,
     cp: u21 = 0,
     kind: TokKind,
-    arg: u3 = 0,
+    arg: u4 = 0,
     flags: u8 = 0,
 };
 
@@ -737,7 +737,7 @@ pub const Node = union(enum) {
 /// opt-in, and seeded presets).
 const Def = struct {
     name: []const u8,
-    nargs: u3,
+    nargs: u4,
     body: Range,
     is_alias: bool = false,
     alias_tok: Tok = .{ .kind = .end },
@@ -923,18 +923,34 @@ pub const ParseCtx = struct {
                 return error.Invalid;
             }
             const d = self.src[self.spos];
-            self.spos += 1;
-            if (d == '\n') return .{ .kind = .newline, .pos = start };
+            if (d == '\n') {
+                self.spos += 1;
+                return .{ .kind = .newline, .pos = start };
+            }
             if (d == '\r') {
+                self.spos += 1;
                 if (self.spos < self.src.len and self.src[self.spos] == '\n') self.spos += 1;
                 return .{ .kind = .newline, .pos = start };
             }
-            if (d == ' ' or d == '\t') return .{ .kind = .ctrl, .name = " ", .cp = ' ', .pos = start };
-            // Single-character control sequence (`\%`, `\{`, ...).
-            var buf: [4]u8 = undefined;
-            buf[0] = d;
-            _ = &buf;
-            return .{ .kind = .ctrl, .cp = d, .name = self.src[self.spos - 1 .. self.spos], .pos = start };
+            if (d == ' ' or d == '\t') {
+                self.spos += 1;
+                return .{ .kind = .ctrl, .name = " ", .cp = ' ', .pos = start };
+            }
+            // Single-character control sequence (`\%`, `\{`, `\α`, ...).
+            const clen = utf8Len(d);
+            if (clen == 0 or self.spos + clen > self.src.len) {
+                self.err_pos = self.spos;
+                self.err_msg = "invalid utf-8";
+                return error.Invalid;
+            }
+            const slice = self.src[self.spos .. self.spos + clen];
+            const cp = decode(slice) orelse {
+                self.err_pos = self.spos;
+                self.err_msg = "invalid utf-8";
+                return error.Invalid;
+            };
+            self.spos += @intCast(clen);
+            return .{ .kind = .ctrl, .cp = cp, .name = slice, .pos = start };
         }
         if (c == '{') {
             self.spos += 1;
@@ -962,7 +978,11 @@ pub const ParseCtx = struct {
             self.err_msg = "invalid utf-8";
             return error.Invalid;
         }
-        const cp = decode(self.src[self.spos .. self.spos + len]);
+        const cp = decode(self.src[self.spos .. self.spos + len]) orelse {
+            self.err_pos = start;
+            self.err_msg = "invalid utf-8";
+            return error.Invalid;
+        };
         self.spos += @intCast(len);
         return .{ .kind = .char, .cp = cp, .pos = start };
     }
@@ -1168,7 +1188,7 @@ pub const ParseCtx = struct {
             return self.push(t);
         }
         var args: [9]Range = undefined;
-        var i: u3 = 0;
+        var i: u4 = 0;
         while (i < def.nargs) : (i += 1) args[i] = try self.captureArg();
         self.expansions += 1;
         if (self.expansions > contract.max_expand) {
@@ -1214,7 +1234,7 @@ pub const ParseCtx = struct {
     /// nested definition fails on its own name at define time).
     /// Budgets mirror lazy expansion (`expansions`, the token pool).
     fn eagerExpand(self: *ParseCtx, body: Range) Error!Range {
-        const ExpFrame = struct { start: u16, len: u16, at: u16, args: [9]Range, nargs: u3, has_args: bool };
+        const ExpFrame = struct { start: u16, len: u16, at: u16, args: [9]Range, nargs: u4, has_args: bool };
         var stack: [65]ExpFrame = undefined;
         stack[0] = .{ .start = body.start, .len = body.len, .at = 0, .args = undefined, .nargs = 0, .has_args = false };
         var nstack: u8 = 1;
@@ -1251,7 +1271,8 @@ pub const ParseCtx = struct {
                 var cur_tok = t;
                 var cur_name = t.name;
                 var guard: u8 = 0;
-                while (self.findDef(cur_name)) |d| {
+                while (!tokIsNoexpand(cur_tok)) {
+                    const d = self.findDef(cur_name) orelse break;
                     if (!d.is_alias) break;
                     self.expansions += 1;
                     if (self.expansions > contract.max_expand or guard >= max_defs) {
@@ -1264,7 +1285,7 @@ pub const ParseCtx = struct {
                     if (cur_tok.kind != .ctrl) break;
                     cur_name = cur_tok.name;
                 }
-                const rd = if (cur_tok.kind == .ctrl) self.findDef(cur_name) else null;
+                const rd = if (cur_tok.kind == .ctrl and !tokIsNoexpand(cur_tok)) self.findDef(cur_name) else null;
                 if (rd) |def| {
                     self.expansions += 1;
                     if (self.expansions > contract.max_expand) {
@@ -1278,7 +1299,7 @@ pub const ParseCtx = struct {
                         return error.ExpansionLimit;
                     }
                     var args: [9]Range = undefined;
-                    var ai: u3 = 0;
+                    var ai: u4 = 0;
                     while (ai < def.nargs) : (ai += 1) {
                         if (f.at >= f.len) return self.fail(t.pos, "expected argument");
                         const a0 = f.start + f.at;
@@ -1332,17 +1353,31 @@ pub fn tokNameEq(a: []const u8, b: []const u8) bool {
 
 fn utf8Len(c: u8) u3 {
     if (c < 0x80) return 1;
-    if (c & 0xE0 == 0xC0) return 2;
-    if (c & 0xF0 == 0xE0) return 3;
-    if (c & 0xF8 == 0xF0) return 4;
+    if (c >= 0xC2 and c <= 0xDF) return 2;
+    if (c >= 0xE0 and c <= 0xEF) return 3;
+    if (c >= 0xF0 and c <= 0xF4) return 4;
     return 0;
 }
 
-fn decode(b: []const u8) u21 {
+fn decode(b: []const u8) ?u21 {
+    if (b.len == 0 or @as(usize, utf8Len(b[0])) != b.len) return null;
     if (b.len == 1) return b[0];
-    if (b.len == 2) return (@as(u21, b[0] & 0x1F) << 6) | (b[1] & 0x3F);
-    if (b.len == 3) return (@as(u21, b[0] & 0x0F) << 12) | (@as(u21, b[1] & 0x3F) << 6) | (b[2] & 0x3F);
-    return (@as(u21, b[0] & 0x07) << 18) | (@as(u21, b[1] & 0x3F) << 12) | (@as(u21, b[2] & 0x3F) << 6) | (b[3] & 0x3F);
+    for (b[1..]) |cont| {
+        if ((cont & 0xC0) != 0x80) return null;
+    }
+    if (b.len == 2) {
+        const cp: u21 = (@as(u21, b[0] & 0x1F) << 6) | (b[1] & 0x3F);
+        if (cp < 0x80) return null;
+        return cp;
+    }
+    if (b.len == 3) {
+        const cp: u21 = (@as(u21, b[0] & 0x0F) << 12) | (@as(u21, b[1] & 0x3F) << 6) | (b[2] & 0x3F);
+        if (cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF)) return null;
+        return cp;
+    }
+    const cp: u21 = (@as(u21, b[0] & 0x07) << 18) | (@as(u21, b[1] & 0x3F) << 12) | (@as(u21, b[2] & 0x3F) << 6) | (b[3] & 0x3F);
+    if (cp < 0x10000 or cp > 0x10FFFF) return null;
+    return cp;
 }
 
 test "lexer splits control sequences and symbols" {
@@ -1475,13 +1510,7 @@ fn hasHi(s: []const u8) bool {
 fn singleCp(s: []const u8) ?u21 {
     if (s.len == 0 or s.len > 4) return null;
     if (@as(usize, utf8Len(s[0])) != s.len) return null;
-    var i: usize = 1;
-    while (i < s.len) : (i += 1) {
-        if (s[i] & 0xC0 != 0x80) return null;
-    }
-    const cp = decode(s);
-    if (cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return null;
-    return cp;
+    return decode(s);
 }
 
 fn seedPresets(self: *ParseCtx, presets: []const contract.PresetMacro) Error!void {
@@ -1534,7 +1563,7 @@ fn seedPresets(self: *ParseCtx, presets: []const contract.PresetMacro) Error!voi
             };
             // Sequential inference like KaTeX (`#1` ⇒ ≥1 …) over the
             // single-pass param bitmask (bit k = `#k+1` referenced).
-            var nargs: u3 = 0;
+            var nargs: u4 = 0;
             while (nargs < 9 and seen & (@as(u16, 1) << nargs) != 0) nargs += 1;
             try pushDef(self, name, nargs, body, false, .{ .kind = .end }, is_char, true, name_cp orelse 0);
         }
@@ -1595,7 +1624,7 @@ fn tokenizePreset(self: *ParseCtx, body: []const u8, seen: *u16) Error!Range {
 fn pushDef(
     self: *ParseCtx,
     name: []const u8,
-    nargs: u3,
+    nargs: u4,
     body: Range,
     is_alias: bool,
     alias_tok: Tok,
@@ -1815,6 +1844,10 @@ fn applyLimits(ctx: *ParseCtx, depth: u8, buf: []u16, n: usize, t: Tok) Error!bo
 }
 
 fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool) Error!Idx {
+    if (depth >= contract.max_nesting_depth) {
+        const t = try ctx.peek();
+        return tooDeep(ctx, t.pos);
+    }
     var buf: [512]u16 = undefined;
     var n: usize = 0;
     var bdepth: u8 = 0;
@@ -1838,7 +1871,10 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
             }
             bdepth -= 1;
         }
-        if (frame == .bracket and t.kind == .char and t.cp == '[') bdepth += 1;
+        if (frame == .bracket and t.kind == .char and t.cp == '[') {
+            if (bdepth >= contract.max_nesting_depth) return tooDeep(ctx, t.pos);
+            bdepth += 1;
+        }
         // `}` and `\\egroup` close groups identically (KaTeX
         // `\\let\\egroup=}` parity, issue #134): `{`/`\\bgroup`
         // groups only — never `\\begingroup` (strict pairing, the
@@ -1907,7 +1943,7 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                     }
                     _ = try ctx.next();
                     const num = try finishGroup(ctx, buf[0..n]);
-                    const frac_id = try parseInfix(ctx, depth, frame, t, num);
+                    const frac_id = try parseInfix(ctx, depth + 1, frame, t, num);
                     n = 0;
                     try put(&buf, &n, frac_id);
                     // parseInfix consumed through the frame end.
@@ -1933,7 +1969,7 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                     // infix (`\color{red}a\\over b` colors the
                     // numerator only) — the #94 stop flag + put/continue.
                     var stopped = false;
-                    const rest = try parseFormula(ctx, depth, frame, &stopped);
+                    const rest = try parseFormula(ctx, depth + 1, frame, &stopped);
                     const decl = try ctx.allocNode(.{
                         .color = .{ .body = rest, .spec = spec },
                     });
@@ -1942,11 +1978,8 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                         continue;
                     }
                     // parseFormula consumed the frame end; wrap rest.
-                    if (n >= 512) return error.NoSpace;
-                    var nb: [512]u16 = undefined;
-                    @memcpy(nb[0..n], buf[0..n]);
-                    nb[n] = decl;
-                    return finishGroup(ctx, nb[0 .. n + 1]);
+                    try put(&buf, &n, decl);
+                    return finishGroup(ctx, buf[0..n]);
                 }
                 if (isStyleName(t.name)) {
                     _ = try ctx.next();
@@ -1957,21 +1990,15 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                     // declarations keep consuming through: KaTeX sizes
                     // the whole frac.)
                     var stopped = false;
-                    const rest = try parseFormula(ctx, depth, frame, &stopped);
+                    const rest = try parseFormula(ctx, depth + 1, frame, &stopped);
                     const styled = try ctx.allocNode(.{ .style = .{ .style = st, .body = rest } });
                     if (stopped) {
                         try put(&buf, &n, styled);
                         continue;
                     }
                     // parseFormula consumed the frame end; wrap rest.
-                    const g = try finishGroup(ctx, buf[0..n]);
-                    _ = g;
-                    // Rebuild: prefix + styled (rest already includes
-                    // everything after the style command).
-                    var nb: [512]u16 = undefined;
-                    @memcpy(nb[0..n], buf[0..n]);
-                    nb[n] = styled;
-                    return finishGroup(ctx, nb[0 .. n + 1]);
+                    try put(&buf, &n, styled);
+                    return finishGroup(ctx, buf[0..n]);
                 }
                 if (sizeMultFor(t.name) != null) {
                     // Size declaration (KaTeX `sizing`: declaration
@@ -1980,14 +2007,10 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                     // (KaTeX `havingSize` resets, never compounds).
                     _ = try ctx.next();
                     const mult = sizeMultFor(t.name).?;
-                    const rest = try parseFormula(ctx, depth, frame, null);
-                    const g = try finishGroup(ctx, buf[0..n]);
-                    _ = g;
+                    const rest = try parseFormula(ctx, depth + 1, frame, null);
                     const sized = try ctx.allocNode(.{ .size = .{ .mult = mult, .body = rest } });
-                    var nb: [512]u16 = undefined;
-                    @memcpy(nb[0..n], buf[0..n]);
-                    nb[n] = sized;
-                    return finishGroup(ctx, nb[0 .. n + 1]);
+                    try put(&buf, &n, sized);
+                    return finishGroup(ctx, buf[0..n]);
                 }
                 if (oldStyleDeclFam(t.name)) |fam| {
                     // Old-style font declarations (KaTeX parity, pinned
@@ -2003,17 +2026,14 @@ fn parseFormulaInner(ctx: *ParseCtx, depth: u8, frame: Frame, infix_stop: ?*bool
                     // was consumed and the row rebuilds like above.
                     _ = try ctx.next();
                     var stopped = false;
-                    const rest = try parseFormula(ctx, depth, frame, &stopped);
+                    const rest = try parseFormula(ctx, depth + 1, frame, &stopped);
                     const decl = try ctx.allocNode(.{ .font = .{ .fam = fam, .body = rest } });
                     if (stopped) {
                         try put(&buf, &n, decl);
                         continue;
                     }
-                    if (n >= 512) return error.NoSpace;
-                    var nb: [512]u16 = undefined;
-                    @memcpy(nb[0..n], buf[0..n]);
-                    nb[n] = decl;
-                    return finishGroup(ctx, nb[0 .. n + 1]);
+                    try put(&buf, &n, decl);
+                    return finishGroup(ctx, buf[0..n]);
                 }
                 const maybe = try parseAtom(ctx, depth);
                 if (maybe) |id| try put(&buf, &n, id);
@@ -2043,7 +2063,7 @@ fn textLit(ctx: *ParseCtx, cmd_pos: u32, s: []const u8) Error!Idx {
     var i: usize = 0;
     while (i < s.len) {
         const len = utf8Len(s[i]);
-        if (len == 0 or i + len > s.len) return error.Invalid;
+        if (len == 0 or i + len > s.len or decode(s[i .. i + len]) == null) return error.Invalid;
         n += 1;
         i += len;
     }
@@ -2052,7 +2072,7 @@ fn textLit(ctx: *ParseCtx, cmd_pos: u32, s: []const u8) Error!Idx {
     var k: usize = 0;
     while (i < s.len) : (k += 1) {
         const len = utf8Len(s[i]);
-        ctx.toks[start + k] = .{ .kind = .char, .cp = decode(s[i .. i + len]), .pos = cmd_pos };
+        ctx.toks[start + k] = .{ .kind = .char, .cp = decode(s[i .. i + len]).?, .pos = cmd_pos };
         i += len;
     }
     return ctx.allocNode(.{ .text = .{ .toks = .{ .start = start, .len = @intCast(n) }, .fam = .rm } });
@@ -4857,7 +4877,7 @@ fn dimenFromBytes(b: []const u8, pos: u32, ctx: *ParseCtx) Error!i16 {
     var fdiv: i64 = 1;
     var digits = false;
     while (i < b.len and b[i] >= '0' and b[i] <= '9') : (i += 1) {
-        int = int * 10 + (b[i] - '0');
+        if (int < 1_000_000_000) int = int * 10 + (b[i] - '0');
         digits = true;
     }
     if (i < b.len and b[i] == '.') {
@@ -5896,7 +5916,11 @@ fn parseVerb(ctx: *ParseCtx, t: Tok) Error!Idx {
         ctx.err_msg = "invalid utf-8";
         return error.Invalid;
     }
-    const delim = decode(ctx.src[p .. p + dl]);
+    const delim = decode(ctx.src[p .. p + dl]) orelse {
+        ctx.err_pos = @intCast(p);
+        ctx.err_msg = "invalid utf-8";
+        return error.Invalid;
+    };
     p += dl;
     const start = try ctx.allocToks(0);
     var count: u16 = 0;
@@ -5912,7 +5936,11 @@ fn parseVerb(ctx: *ParseCtx, t: Tok) Error!Idx {
             ctx.err_msg = "invalid utf-8";
             return error.Invalid;
         }
-        const cp = decode(ctx.src[p .. p + l]);
+        const cp = decode(ctx.src[p .. p + l]) orelse {
+            ctx.err_pos = @intCast(p);
+            ctx.err_msg = "invalid utf-8";
+            return error.Invalid;
+        };
         if (cp == delim) {
             p += l;
             break;
@@ -6694,6 +6722,7 @@ fn ruleDimenFromGroup(ctx: *ParseCtx, g: Idx, pos: u32) Error!i16 {
 
 /// `\substack{a \\ b \\ ...}`: centered rows, no `\begin`.
 fn parseSubstack(ctx: *ParseCtx, depth: u8, cmd: Tok) Error!Idx {
+    if (depth >= contract.max_nesting_depth) return tooDeep(ctx, cmd.pos);
     const pk = try ctx.peek();
     if (pk.kind != .lbrace) return ctx.fail(cmd.pos, "expected '{'");
     _ = try ctx.next();
@@ -6731,7 +6760,7 @@ fn parseSubstack(ctx: *ParseCtx, depth: u8, cmd: Tok) Error!Idx {
                         gap = try parseRowGap(ctx, t);
                         break;
                     }
-                    const maybe = try parseAtom(ctx, depth);
+                    const maybe = try parseAtom(ctx, depth + 1);
                     if (maybe) |id| {
                         if (n >= 512) return error.NoSpace;
                         buf[n] = id;
@@ -6772,7 +6801,7 @@ fn parseNewCommand(ctx: *ParseCtx, cmd: Tok, renew: bool, provide: bool) Error!v
     } else {
         return ctx.fail(nt.pos, "expected control sequence");
     }
-    var nargs: u3 = 0;
+    var nargs: u4 = 0;
     const pk = try ctx.peek();
     if (pk.kind == .char and pk.cp == '[') {
         _ = try ctx.next();
@@ -6809,7 +6838,7 @@ fn parseNewCommand(ctx: *ParseCtx, cmd: Tok, renew: bool, provide: bool) Error!v
 /// Installs push a shadowing entry; scopes truncate it away unless
 /// it escapes (global `\gdef`/`\xdef`, `\global`-prefixed, or the
 /// `globalGroup` opt-in).
-fn storeDef(ctx: *ParseCtx, name: []const u8, nargs: u3, body: Range, global: bool) Error!void {
+fn storeDef(ctx: *ParseCtx, name: []const u8, nargs: u4, body: Range, global: bool) Error!void {
     const escapes = global or ctx.force_global or ctx.global_group;
     return pushDef(ctx, name, nargs, body, false, .{ .kind = .end }, false, escapes, 0);
 }
@@ -6850,7 +6879,7 @@ fn expandAfterOnce(ctx: *ParseCtx) Error!void {
 fn parseEdef(ctx: *ParseCtx, cmd: Tok) Error!void {
     const nt = try ctx.next();
     if (nt.kind != .ctrl or nt.name.len == 0) return ctx.fail(nt.pos, "expected control sequence");
-    var nargs: u3 = 0;
+    var nargs: u4 = 0;
     while (true) {
         const q = try ctx.peek();
         if (q.kind == .char and q.cp == '#') {
@@ -6873,22 +6902,35 @@ fn parseEdef(ctx: *ParseCtx, cmd: Tok) Error!void {
 fn parseGlobal(ctx: *ParseCtx, cmd: Tok, via_global: bool) Error!void {
     _ = cmd;
     const saved = ctx.force_global;
-    ctx.force_global = via_global;
+    var force = via_global;
     defer ctx.force_global = saved;
-    const nt = try ctx.next();
-    if (nt.kind != .ctrl or nt.name.len <= 1) return ctx.fail(nt.pos, "invalid token after macro prefix");
-    if (tokNameEq(nt.name, "global")) return parseGlobal(ctx, nt, true);
-    if (tokNameEq(nt.name, "long")) return parseGlobal(ctx, nt, via_global);
-    if (tokNameEq(nt.name, "def") or tokNameEq(nt.name, "gdef")) return parseDef(ctx, nt);
-    if (tokNameEq(nt.name, "edef") or tokNameEq(nt.name, "xdef")) return parseEdef(ctx, nt);
-    if (tokNameEq(nt.name, "let")) return parseLet(ctx, nt);
-    return ctx.fail(nt.pos, "invalid token after macro prefix");
+    var steps: u8 = 1;
+    while (true) {
+        const nt = try ctx.next();
+        if (nt.kind != .ctrl or nt.name.len <= 1) return ctx.fail(nt.pos, "invalid token after macro prefix");
+        if (tokNameEq(nt.name, "global")) {
+            if (steps >= contract.max_nesting_depth) return tooDeep(ctx, nt.pos);
+            steps += 1;
+            force = true;
+            continue;
+        }
+        if (tokNameEq(nt.name, "long")) {
+            if (steps >= contract.max_nesting_depth) return tooDeep(ctx, nt.pos);
+            steps += 1;
+            continue;
+        }
+        ctx.force_global = force;
+        if (tokNameEq(nt.name, "def") or tokNameEq(nt.name, "gdef")) return parseDef(ctx, nt);
+        if (tokNameEq(nt.name, "edef") or tokNameEq(nt.name, "xdef")) return parseEdef(ctx, nt);
+        if (tokNameEq(nt.name, "let")) return parseLet(ctx, nt);
+        return ctx.fail(nt.pos, "invalid token after macro prefix");
+    }
 }
 
 fn parseDef(ctx: *ParseCtx, cmd: Tok) Error!void {
     const nt = try ctx.next();
     if (nt.kind != .ctrl or nt.name.len == 0) return ctx.fail(nt.pos, "expected control sequence");
-    var nargs: u3 = 0;
+    var nargs: u4 = 0;
     while (true) {
         const q = try ctx.peek();
         if (q.kind == .char and q.cp == '#') {
@@ -9050,4 +9092,131 @@ test "engine command tables feed isBuiltin" {
     // silently stop being builtin.
     for (engine_def_names) |n| try std.testing.expect(isEngineDefName(n));
     for (engine_ctrl_names) |c| try std.testing.expect(isEngineCtrlName(c));
+}
+
+test "512 atoms followed by declaration hits NoSpace without OOB" {
+    const decls = [_][]const u8{
+        "\\displaystyle x",
+        "\\Large x",
+        "\\bf x",
+        "\\color{red} x",
+    };
+    for (decls) |decl| {
+        var src: [512 + 32]u8 = undefined;
+        @memset(src[0..512], 'a');
+        @memcpy(src[512 .. 512 + decl.len], decl);
+        var ctx = ParseCtx.init(src[0 .. 512 + decl.len]);
+        try std.testing.expectError(error.NoSpace, parse(&ctx, false));
+    }
+}
+
+test "repeated declarations, prefixes, substack, and brackets trip TooDeep" {
+    // Repeated `\bf ` declarations.
+    {
+        var src: [40 * 4 + 1]u8 = undefined;
+        for (0..40) |i| @memcpy(src[i * 4 .. i * 4 + 4], "\\bf ");
+        src[40 * 4] = 'x';
+        var ctx = ParseCtx.init(&src);
+        try std.testing.expectError(error.TooDeep, parse(&ctx, false));
+    }
+    // Repeated `\long ` prefixes.
+    {
+        var src: [40 * 6 + 9]u8 = undefined;
+        for (0..40) |i| @memcpy(src[i * 6 .. i * 6 + 6], "\\long ");
+        @memcpy(src[40 * 6 ..], "\\def\\a{x}");
+        var ctx = ParseCtx.init(&src);
+        try std.testing.expectError(error.TooDeep, parse(&ctx, false));
+    }
+    // Nested `\substack{...}`.
+    {
+        var src: [40 * 10 + 1 + 40]u8 = undefined;
+        for (0..40) |i| @memcpy(src[i * 10 .. i * 10 + 10], "\\substack{");
+        src[40 * 10] = 'x';
+        @memset(src[40 * 10 + 1 ..], '}');
+        var ctx = ParseCtx.init(&src);
+        try std.testing.expectError(error.TooDeep, parse(&ctx, false));
+    }
+    // Deeply nested `[` inside `\sqrt[...]{x}`.
+    {
+        var src: [6 + 40 + 40 + 3]u8 = undefined;
+        @memcpy(src[0..6], "\\sqrt[");
+        @memset(src[6..46], '[');
+        @memset(src[46..86], ']');
+        @memcpy(src[86..89], "{x}");
+        var ctx = ParseCtx.init(&src);
+        try std.testing.expectError(error.TooDeep, parse(&ctx, false));
+    }
+}
+
+test "8 and 9 argument macros work without u3 overflow" {
+    // `\def` with 9 args.
+    {
+        var ctx = ParseCtx.init("\\def\\nine#1#2#3#4#5#6#7#8#9{#9#8#1}\\nine{a}{b}{c}{d}{e}{f}{g}{h}{i}");
+        const root = try parse(&ctx, false);
+        const g = ctx.nodes[root].group;
+        try std.testing.expectEqual(@as(u16, 3), g.len);
+        try std.testing.expectEqual(@as(u21, 'i'), ctx.nodes[ctx.kids[g.start]].atom.cp);
+        try std.testing.expectEqual(@as(u21, 'h'), ctx.nodes[ctx.kids[g.start + 1]].atom.cp);
+        try std.testing.expectEqual(@as(u21, 'a'), ctx.nodes[ctx.kids[g.start + 2]].atom.cp);
+    }
+    // `\newcommand` with [8] and [9].
+    {
+        var ctx = ParseCtx.init("\\newcommand{\\eight}[8]{#8#1}\\eight{a}{b}{c}{d}{e}{f}{g}{h}");
+        const root = try parse(&ctx, false);
+        const g = ctx.nodes[root].group;
+        try std.testing.expectEqual(@as(u16, 2), g.len);
+        try std.testing.expectEqual(@as(u21, 'h'), ctx.nodes[ctx.kids[g.start]].atom.cp);
+        try std.testing.expectEqual(@as(u21, 'a'), ctx.nodes[ctx.kids[g.start + 1]].atom.cp);
+    }
+    {
+        var ctx = ParseCtx.init("\\newcommand{\\ninecmd}[9]{#9}\\ninecmd{a}{b}{c}{d}{e}{f}{g}{h}{i}");
+        const root = try parse(&ctx, false);
+        const g = ctx.nodes[root].group;
+        try std.testing.expectEqual(@as(u16, 1), g.len);
+        try std.testing.expectEqual(@as(u21, 'i'), ctx.nodes[ctx.kids[g.start]].atom.cp);
+    }
+    // `\edef` with 9 args.
+    {
+        var ctx = ParseCtx.init("\\edef\\enine#1#2#3#4#5#6#7#8#9{#9#8}\\enine{a}{b}{c}{d}{e}{f}{g}{h}{i}");
+        const root = try parse(&ctx, false);
+        const g = ctx.nodes[root].group;
+        try std.testing.expectEqual(@as(u16, 2), g.len);
+        try std.testing.expectEqual(@as(u21, 'i'), ctx.nodes[ctx.kids[g.start]].atom.cp);
+        try std.testing.expectEqual(@as(u21, 'h'), ctx.nodes[ctx.kids[g.start + 1]].atom.cp);
+    }
+}
+
+test "strict UTF-8 validation, multi-byte escape, and edef noexpand" {
+    const bad_utf8 = [_][]const u8{
+        "\xC3\x28", // invalid continuation byte
+        "\xC0\xAF", // overlong 2-byte
+        "\xC1\xBF", // overlong 2-byte
+        "\xE0\x80\xAF", // overlong 3-byte
+        "\xF0\x80\x80\xAF", // overlong 4-byte
+        "\xED\xA0\x80", // UTF-16 high surrogate U+D800
+        "\xED\xBF\xBF", // UTF-16 low surrogate U+DFFF
+        "\xF4\x90\x80\x80", // > U+10FFFF
+        "\xF5\x80\x80\x80", // invalid lead byte
+        "\\\xED\xA0\x80", // invalid UTF-8 after backslash
+    };
+    for (bad_utf8) |src| {
+        var ctx = ParseCtx.init(src);
+        try std.testing.expectError(error.Invalid, parse(&ctx, false));
+    }
+    // Multi-byte single-char escape `\α` lexes as one `.ctrl` token.
+    {
+        var ctx = ParseCtx.init("\\\u{03B1}x");
+        const t0 = try ctx.next();
+        try std.testing.expect(t0.kind == .ctrl and t0.cp == 0x03B1 and tokNameEq(t0.name, "\u{03B1}"));
+        const t1 = try ctx.next();
+        try std.testing.expect(t1.kind == .char and t1.cp == 'x');
+    }
+    // `eagerExpand` honors `tok_noexpand` on `\let`-bound builtins.
+    {
+        var ctx = ParseCtx.init("\\let\\realint=\\int\\def\\int{X}\\edef\\a{\\realint}\\a");
+        const root = try parse(&ctx, false);
+        const g = ctx.nodes[root].group;
+        try std.testing.expectEqual(@as(u16, 1), g.len);
+        try std.testing.expect(ctx.nodes[ctx.kids[g.start]] == .op);
+    }
 }

@@ -5,22 +5,20 @@ host integrator needs to upgrade deliberately instead of by
 surprise. **Maintainers: append here with every entry-point,
 struct, or hook change** (additive or breaking), before merging.
 
-## Unreleased — no tagged releases yet
+## Unreleased (post-v0.0.0)
 
-No versioned binaries are published yet — not a contradiction:
-issue #259 is closed (the release workflow
-`.github/workflows/release.yml` exists), but no `v*` tag has been
-pushed, so no GitHub release assets exist. The first `v*` tag
-publishes the first binaries for every package on all six
+Issue #259 is closed: the release workflow
+`.github/workflows/release.yml` publishes versioned binaries on
+every `v*` tag (`v0.0.0` is the initial pre-1.0 tag) for all six
 `x86_64`/`aarch64` × `linux`/`macos`/`windows` targets —
-`libzatex` / `libzatex_mathml` / `libzatex_svg` static + dynamic
+`libzatex` and `libzatex_mathml` static + dynamic
 (`-static.lib` + `.dll` + `-import.lib` on Windows),
 `zatex-png` / `zatex-svg` CLIs (CoreGraphics backend on macOS,
 software elsewhere), headers (`zatex`, `zatex_fileprovider`,
-`zatex_mathml`) + `SHA256SUMS`, per `docs/install.md`); until
-then hosts pin from source (§4 of that recipe: commit SHA +
-local checksums + `zatex_version()` word). Current source state
-for hosts building from source:
+`zatex_mathml`) + `SHA256SUMS`, per `docs/install.md`. Hosts
+building unreleased changes from source pin per §5 of that recipe
+(commit SHA + local checksums + `zatex_version()` word). Current
+source state for hosts building from source:
 
 - Library version `0.0.0` (`contract.version`, `build.zig.zon`;
   the two are pinned equal by `tools/check_release_docs.sh`).

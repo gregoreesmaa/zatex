@@ -4,15 +4,15 @@
 #
 # Issue #275 was a contradiction: #259 (versioned dylib artifacts) is
 # closed, yet the changelog read as if no release machinery existed.
-# The workflow exists; only the first `v*` tag is still missing. This
-# gate fails loudly if the three surfaces ever disagree again:
+# The workflow publishes on `v*` tags (`v0.0.0` is the initial tag).
+# This gate fails loudly if the three surfaces ever disagree again:
 #   - .github/workflows/release.yml publishes on `v*` tags with
 #     versioned libzatex-<tag>-<target> assets (plus the mathml lib,
 #     both CLI tools, headers — never libzatex_svg: pure Zig module,
 #     no C ABI, nothing to link) + SHA256SUMS,
-#   - docs/install.md names those same assets and states the same
-#     first-tag trigger plus the until-then source-pin recipe,
-#   - CHANGELOG.md states #259 closed / first-tag trigger,
+#   - docs/install.md names those same assets and states the `v*` tag
+#     trigger plus the source-pin recipe (§5),
+#   - CHANGELOG.md states #259 closed / `v*` tag trigger,
 #   - packages/zatex/build.zig.zon and contract.version agree,
 #   - the zatex_version() 16/8/8 widths are documented in
 #     contract.zig, cabi.zig, and zatex.h (issue #276).
@@ -53,10 +53,10 @@ need "$INSTALL" 'libzatex_mathml-vX.Y.Z-<target>'
 need "$INSTALL" 'zatex-png-vX.Y.Z-<target>'
 need "$INSTALL" 'zatex-svg-vX.Y.Z-<target>'
 need "$INSTALL" 'SHA256SUMS'
-need "$INSTALL" 'first `v*` tag'
+need "$INSTALL" '`v*` tag'
 need "$INSTALL" 'issue #259 is closed'
-need "$LOG" 'first `v*` tag'
-need "$LOG" 'issue #259 is closed'
+need "$LOG" '`v*` tag'
+need "$LOG" 'Issue #259 is closed'
 
 # Package version pin: zon "0.0.0" must equal contract major.minor.patch.
 zon_ver=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$ZON" | head -n 1)

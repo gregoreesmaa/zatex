@@ -21,6 +21,7 @@ comptime {
 /// MathML Core serialization of one formula into caller-owned `out`.
 /// Pure structural mapping over the parse tree — no layout math.
 pub const render = mathml_mod.render;
+pub const renderEx = mathml_mod.renderEx;
 
 test {
     // Force every test-bearing source into analysis so its tests

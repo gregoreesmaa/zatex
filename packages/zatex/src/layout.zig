@@ -114,7 +114,7 @@ pub const max_bkids: usize = 1536;
 /// advance+extents; the memo collapses repeats toward
 /// distinct-glyph cost. Fixed struct, per-layout only, no heap —
 /// and bit-identical output (same hook values, fewer calls).
-const memo_slots: usize = 4;
+const memo_slots: usize = 16;
 const MemoEntry = struct {
     font: u16 = 0,
     glyph: u16 = 0,
@@ -134,6 +134,10 @@ pub const LayCtx = struct {
     /// Minimum fence height requested by an enclosing `\left..\right`
     /// (consumed by `\middle`), in font units.
     fence_need: i32 = 0,
+    /// Set by `.middle` during a `\left..\right` probe pass so
+    /// `layoutDelim` only runs the second pass (after rewinding pool
+    /// marks) when a `\middle` actually occurs at this delim level.
+    saw_middle: bool = false,
     /// Nearest enclosing font override (`\mathrm{...}` etc.).
     fam_subst: ?parse.FontFam = null,
     /// Ambient paint (`\color` scope, issue #35) plus its stack.
@@ -314,7 +318,10 @@ fn layoutNode(lc: *LayCtx, style: parse.Style, id: Idx) Error!u16 {
         .sqrt => |s| return layoutSqrt(lc, style, s),
         .supsub => |s| return layoutSupSub(lc, style, s),
         .delim => |d| return layoutDelim(lc, style, d),
-        .middle => |m| return layoutFence(lc, style, m.cp, lc.fence_need, false),
+        .middle => |m| {
+            lc.saw_middle = true;
+            return layoutFence(lc, style, m.cp, lc.fence_need, false);
+        },
         .big => |b| return layoutBig(lc, style, b),
         .accent => |a| return layoutAccent(lc, style, a),
         .over => |o| return layoutOver(lc, style, o),
@@ -532,7 +539,7 @@ fn layoutNode(lc: *LayCtx, style: parse.Style, id: Idx) Error!u16 {
                 .ha = if (s.keep_t) bb.ha else 0,
                 .db = if (s.keep_b) bb.db else 0,
                 .kind = bb.kind,
-                .flags = bb.flags & flag_invisible,
+                .flags = bb.flags & (flag_invisible | flag_mirror),
             });
         },
         .raisebox => |r| {
@@ -1739,8 +1746,8 @@ fn layoutSqrt(lc: *LayCtx, style: parse.Style, s: anytype) Error!u16 {
     // bar, which grows to 0.049 in script styles while the vinculum
     // does not.
     const font: u16 = @intFromEnum(contract.FontId.rm);
-    const th = lc.ruleTh(font, .fraction_bar);
-    const rw = lc.ruleTh(font, .radical);
+    const th = @divTrunc(lc.ruleTh(font, .fraction_bar) * size, 1000);
+    const rw = @divTrunc(lc.ruleTh(font, .radical) * size, 1000);
     const phi = if (style.isDisplay()) @divTrunc(x_height_1000 * size, 1000) else th;
     const clearance0 = th + @divTrunc(phi, 4);
     // Radical sign, grown through the variant hook when available.
@@ -1983,7 +1990,12 @@ fn layoutFence(lc: *LayCtx, style: parse.Style, cp: u21, need: i32, variant_box:
     }
     const font: u16 = @intFromEnum(contract.FontId.rm);
     const g0 = lc.glyphId(font, cp);
-    const g = if (need > 0) lc.variant(font, g0, @divTrunc(need * 1000, size)) else g0;
+    const v_arg: i32 = @intCast(std.math.clamp(
+        @divTrunc(@as(i64, need) * 1000, size),
+        @as(i64, std.math.minInt(i32)),
+        @as(i64, std.math.maxInt(i32)),
+    ));
+    const g = if (need > 0) lc.variant(font, g0, v_arg) else g0;
     const ae = lc.advExt(font, g);
     const adv = ae.adv;
     const w = @divTrunc(adv * size, 1000);
@@ -2012,11 +2024,15 @@ fn layoutFence(lc: *LayCtx, style: parse.Style, cp: u21, need: i32, variant_box:
             total = need;
         }
         if (total) |t| {
-            const axis = @divTrunc((@as(i32, 250) * size), 1000);
-            const half = @divTrunc(t + 1, 2);
-            ha = axis + half;
-            db = half - axis;
-            if (db < 0) db = 0;
+            const axis: i64 = @divTrunc(@as(i64, 250) * size, 1000);
+            const half: i64 = @divTrunc(@as(i64, t) + 1, 2);
+            ha = @intCast(std.math.clamp(
+                axis + half,
+                @as(i64, std.math.minInt(i32)),
+                @as(i64, std.math.maxInt(i32)),
+            ));
+            const db64 = half - axis;
+            db = if (db64 < 0) 0 else @intCast(std.math.clamp(db64, 0, @as(i64, std.math.maxInt(i32))));
         }
     }
     return lc.allocBox(.{
@@ -2029,36 +2045,57 @@ fn layoutFence(lc: *LayCtx, style: parse.Style, cp: u21, need: i32, variant_box:
 
 fn layoutDelim(lc: *LayCtx, style: parse.Style, d: anytype) Error!u16 {
     const prev_need = lc.fence_need;
+    const prev_mid = lc.saw_middle;
     // Measure pass (middles at natural size), then the real pass with
     // `\middle` separators grown to the full fence height. Rule 15e
     // fixed delimiters (`\genfrac`, issue #112) skip the probe —
     // `\middle` requires `\left`, so none can occur — and target the
-    // fixed height instead of growing to content.
+    // fixed height instead of growing to content. When the body has no
+    // `\middle` at this delim level, reuse the probe box directly; when
+    // it does, rewind `nboxes`/`nbkids` before the second pass so
+    // nested `\left..\right` never leaks pool slots.
     var need: i32 = undefined;
+    var body: u16 = undefined;
     if (d.fixed) {
         need = @divTrunc(rule15eNeed(style) * lc.effSize(style), 1000);
+        body = try layoutNode(lc, style, d.body);
     } else {
         // TeX `make_left_right` target (KaTeX `delimiters.js`,
         // issue #102): the fence covers the body's max distance
         // from the axis, grown by delimiterFactor 901/500 with a
         // 5pt (500mu at 10pt/em) shortfall allowance.
+        const mark_boxes = lc.nboxes;
+        const mark_bkids = lc.nbkids;
         lc.fence_need = 0;
+        lc.saw_middle = false;
         const probe = try layoutNode(lc, style, d.body);
         const pb = lc.boxes[probe];
-        const size = lc.effSize(style);
-        const axis = @divTrunc(@as(i32, 250) * size, 1000);
-        const dist_a = pb.ha - axis;
-        const dist_b = pb.db + axis;
-        const max_dist = if (dist_a > dist_b) dist_a else dist_b;
-        const shortfall = @divTrunc(@as(i32, 500) * size, 1000);
-        const grow = @divTrunc(max_dist * 901, 500);
-        const span = 2 * max_dist - shortfall;
-        need = if (grow > span) grow else span;
-        lc.fence_need = need;
+        const size: i64 = lc.effSize(style);
+        const axis: i64 = @divTrunc(250 * size, 1000);
+        const dist_a: i64 = @as(i64, pb.ha) - axis;
+        const dist_b: i64 = @as(i64, pb.db) + axis;
+        const max_dist: i64 = if (dist_a > dist_b) dist_a else dist_b;
+        const shortfall: i64 = @divTrunc(500 * size, 1000);
+        const grow: i64 = @divTrunc(max_dist * 901, 500);
+        const span: i64 = 2 * max_dist - shortfall;
+        const need64: i64 = if (grow > span) grow else span;
+        need = @intCast(std.math.clamp(
+            need64,
+            @as(i64, std.math.minInt(i32)),
+            @as(i64, std.math.maxInt(i32)),
+        ));
+        if (lc.saw_middle) {
+            lc.nboxes = mark_boxes;
+            lc.nbkids = mark_bkids;
+            lc.fence_need = need;
+            body = try layoutNode(lc, style, d.body);
+        } else {
+            body = probe;
+        }
     }
-    const body = try layoutNode(lc, style, d.body);
     const bb = lc.boxes[body];
     lc.fence_need = prev_need;
+    lc.saw_middle = prev_mid;
     const s = try lc.allocKids(3);
     var x: i32 = 0;
     var ha = bb.ha;
@@ -2126,7 +2163,7 @@ fn layoutBig(lc: *LayCtx, style: parse.Style, b: anytype) Error!u16 {
 /// the centered fixed glyph bit-identically (issues #31/#37).
 fn spanScale(span: i32, nat: i32) u16 {
     if (nat <= 0 or span <= nat) return 1000;
-    const q = @divTrunc(span * 1000, nat);
+    const q: i64 = @divTrunc(@as(i64, span) * 1000, nat);
     return if (q > 65535) 65535 else @intCast(q);
 }
 
@@ -2137,7 +2174,7 @@ fn spanScale(span: i32, nat: i32) u16 {
 /// `spanScale` stays stretch-only for braces (issues #31/#37).
 fn fitScale(span: i32, nat: i32) u16 {
     if (nat <= 0 or span <= 0 or span == nat) return 1000;
-    const q = @divTrunc(span * 1000, nat);
+    const q: i64 = @divTrunc(@as(i64, span) * 1000, nat);
     if (q < 1) return 1;
     return if (q > 65535) 65535 else @intCast(q);
 }
@@ -2601,7 +2638,7 @@ fn xMinWidth(kind: parse.OverKind) i32 {
 fn layoutOver(lc: *LayCtx, style: parse.Style, o: anytype) Error!u16 {
     const size = lc.effSize(style);
     const font: u16 = @intFromEnum(contract.FontId.rm);
-    const th = lc.ruleTh(font, .overline);
+    const th = @divTrunc(lc.ruleTh(font, .overline) * size, 1000);
     const gap: i32 = @divTrunc((@as(i32, 150) * size), 1000);
     switch (o.kind) {
         // KaTeX renders `\underbar` with the exact underline
@@ -3687,7 +3724,7 @@ fn layoutEnv(lc: *LayCtx, style: parse.Style, e: anytype) Error!u16 {
             if (cell.is_rule) {
                 // Row rules span the table at the provider rule
                 // thickness; `\hdashline` tiles dashes (KaTeX parity).
-                const th = @divTrunc(lc.ruleTh(@intFromEnum(contract.FontId.rm), .fraction_bar) * size, 1000);
+                const th: i32 = @max(@as(i32, 1), @divTrunc(lc.ruleTh(@intFromEnum(contract.FontId.rm), .fraction_bar) * size, 1000));
                 if (cell.dash) {
                     const dl = 3 * th;
                     const gp = 2 * th;
@@ -4338,4 +4375,115 @@ fn emitBox(lc: *LayCtx, ec: *EmitCtx, id: u16, x: i32, base: i32) Error!void {
             ec.m_off = saved_off;
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+const TestStub = struct {
+    fn gid(_: *const anyopaque, _: u16, cp: u21) u16 {
+        return @truncate(cp);
+    }
+    fn adv(_: *const anyopaque, _: u16, _: u16) i32 {
+        return 500;
+    }
+    fn rule(_: *const anyopaque, _: u16, _: contract.RuleKind) i32 {
+        return 40;
+    }
+    fn ext(_: *const anyopaque, _: u16, _: u16) [2]i32 {
+        return .{ 700, 250 };
+    }
+    fn provider() contract.MetricsProvider {
+        const S = struct {
+            var dummy: u8 = 0;
+        };
+        return .{
+            .ctx = &S.dummy,
+            .glyphId = gid,
+            .advance = adv,
+            .ruleThickness = rule,
+            .extents = ext,
+        };
+    }
+};
+
+test "nested left-right delim reuses pool without O(2^d) blowup" {
+    // 10-deep nested \left( ... \right) previously exhausted the 640-box
+    // pool via O(2^d) unrewound probe passes. With probe reuse / pool
+    // rewind, both plain and \middle-bearing nests stay linear.
+    var runs_buf: [256]ir.Run = undefined;
+    var rules_buf: [64]ir.Rule = undefined;
+    var glyphs_buf: [512]u16 = undefined;
+
+    const src_plain = "\\left(\\left(\\left(\\left(\\left(\\left(\\left(\\left(\\left(\\left(x\\right)\\right)\\right)\\right)\\right)\\right)\\right)\\right)\\right)\\right)";
+    var pc = parse.ParseCtx.init(src_plain);
+    const root = try parse.parse(&pc, true);
+    var lc = LayCtx.init(&pc, TestStub.provider());
+    const out = try layout(&lc, root, .D, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expect(out.width > 0);
+    try std.testing.expect(lc.nboxes < 120);
+    try std.testing.expect(lc.nbkids < 120);
+
+    // Nested with \middle also rewinds probe allocations cleanly.
+    const src_mid = "\\left(\\left(\\left(\\left(a\\middle|b\\right)\\middle|c\\right)\\middle|d\\right)\\middle|e\\right)";
+    var pc2 = parse.ParseCtx.init(src_mid);
+    const root2 = try parse.parse(&pc2, true);
+    var lc2 = LayCtx.init(&pc2, TestStub.provider());
+    const out2 = try layout(&lc2, root2, .D, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expect(out2.width > 0);
+    try std.testing.expect(lc2.nboxes < 120);
+}
+
+test "large rule and delimiter scaling do not overflow i32" {
+    // spanScale / fitScale / layoutDelim / layoutFence must not panic
+    // on huge spans or extents.
+    try std.testing.expectEqual(@as(u16, 65535), spanScale(std.math.maxInt(i32) - 10, 100));
+    try std.testing.expectEqual(@as(u16, 65535), fitScale(std.math.maxInt(i32) - 10, 100));
+
+    var runs_buf: [64]ir.Run = undefined;
+    var rules_buf: [64]ir.Rule = undefined;
+    var glyphs_buf: [128]u16 = undefined;
+
+    const src = "\\left(\\rule{3000pt}{3000pt}\\right)";
+    var pc = parse.ParseCtx.init(src);
+    const root = try parse.parse(&pc, true);
+    var lc = LayCtx.init(&pc, TestStub.provider());
+    const out = try layout(&lc, root, .D, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expect(out.width > 0);
+    try std.testing.expect(out.height_above > 0);
+}
+
+test "smash preserves mirror flag and hdashline clamps rule thickness" {
+    var runs_buf: [64]ir.Run = undefined;
+    var rules_buf: [64]ir.Rule = undefined;
+    var glyphs_buf: [128]u16 = undefined;
+
+    // \smash\reflectbox{x} directly wraps the mirror box and must keep the mirrored run flag.
+    var pc = parse.ParseCtx.init("\\smash\\reflectbox{x}");
+    const root = try parse.parse(&pc, false);
+    var lc = LayCtx.init(&pc, TestStub.provider());
+    const out = try layout(&lc, root, .T, &runs_buf, &rules_buf, &glyphs_buf);
+    try std.testing.expectEqual(@as(usize, 1), out.runs.len);
+    try std.testing.expect(out.runs[0].mirrored);
+
+    // \hdashline under tiny ruleThickness (1) at scriptscript size (500)
+    // previously truncated th to 0 and looped infinitely.
+    const TinyRule = struct {
+        fn rule(_: *const anyopaque, _: u16, _: contract.RuleKind) i32 {
+            return 1;
+        }
+        fn adv(_: *const anyopaque, _: u16, _: u16) i32 {
+            return 100;
+        }
+    };
+    var rules_big: [256]ir.Rule = undefined;
+    var p = TestStub.provider();
+    p.ruleThickness = TinyRule.rule;
+    p.advance = TinyRule.adv;
+    var pc2 = parse.ParseCtx.init("\\begin{array}{c}a\\\\\\hdashline b\\end{array}");
+    const root2 = try parse.parse(&pc2, false);
+    var lc2 = LayCtx.init(&pc2, p);
+    const out2 = try layout(&lc2, root2, .SS, &runs_buf, &rules_big, &glyphs_buf);
+    try std.testing.expect(out2.rules.len > 0);
 }

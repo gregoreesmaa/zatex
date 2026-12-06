@@ -22,9 +22,9 @@
 #include "zatex.h"
 #include "zatex_fileprovider.h"
 
-#define MAX_RUNS 256
-#define MAX_RULES 64
-#define MAX_GLYPHS 4096
+#define MAX_RUNS ZATEX_MAX_RUNS
+#define MAX_RULES ZATEX_MAX_RULES
+#define MAX_GLYPHS ZATEX_MAX_GLYPHS
 
 static const char *fp_code_name(int code) {
     switch (code) {
@@ -40,14 +40,14 @@ static const char *fp_code_name(int code) {
 
 static const char *layout_status_name(int32_t status) {
     switch (status) {
-    case 0: return "ok";
-    case 1: return "unsupported";
-    case 2: return "invalid";
-    case 3: return "too deep";
-    case 4: return "too long";
-    case 5: return "expansion limit";
-    case 6: return "no space (grow the buffers)";
-    case 7: return "limit (over the engine ceilings)";
+    case ZATEX_STATUS_OK: return "ok";
+    case ZATEX_STATUS_UNSUPPORTED: return "unsupported";
+    case ZATEX_STATUS_INVALID: return "invalid";
+    case ZATEX_STATUS_TOO_DEEP: return "too deep";
+    case ZATEX_STATUS_TOO_LONG: return "too long";
+    case ZATEX_STATUS_EXPANSION_LIMIT: return "expansion limit";
+    case ZATEX_STATUS_NO_SPACE: return "no space (grow the buffers)";
+    case ZATEX_STATUS_LIMIT: return "limit (invalid request shape)";
     default: return "unknown";
     }
 }
@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     zatex_layout_utf8_ex(tex, strlen(tex), false, &metrics,
                          runs, MAX_RUNS, sizeof(runs[0]),
                          rules, MAX_RULES, glyphs, MAX_GLYPHS, &out);
-    if (out.status != 0) {
+    if (out.status != ZATEX_STATUS_OK) {
         fprintf(stderr, "hello: layout %s", layout_status_name(out.status));
         if (out.err_msg_len > 0) fprintf(stderr, " at byte %u: %.*s", out.err_offset, (int)out.err_msg_len, out.err_msg);
         fprintf(stderr, "\n");

@@ -357,7 +357,8 @@ pub const FtRun = struct {
         if (self.font.fns.Load_Glyph(self.font.face, glyph, FT_LOAD_RENDER) != 0) return;
         const slot = self.font.faceRec().glyph orelse return;
         const bm = slot.bitmap;
-        if (bm.pixel_mode != FT_PIXEL_MODE_GRAY or bm.buffer == null) return;
+        if (bm.pixel_mode != FT_PIXEL_MODE_GRAY or bm.buffer == null or bm.pitch == 0 or bm.rows == 0 or bm.width == 0) return;
+        const pitch: usize = @intCast(@abs(bm.pitch));
         const sx: f64 = if (self.x_scale > 0) self.x_scale else 1;
         const dw: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(bm.width)) * sx));
         // Mirrored ink spans [x-left-dw, x-left]: the bearing hangs
@@ -380,6 +381,8 @@ pub const FtRun = struct {
             // ink shifts right by shear times that height.
             const hab: i64 = @as(i64, slot.bitmap_top) - @as(i64, dy);
             const shx: i64 = @as(i64, @intFromFloat(@round(shear * @as(f64, @floatFromInt(hab)))));
+            const src_row: usize = if (bm.pitch < 0) bm.rows - 1 - dy else dy;
+            const row_off: usize = src_row * pitch;
             var dx: u32 = 0;
             while (dx < dw) : (dx += 1) {
                 const col: i64 = ox + dx + shx;
@@ -387,7 +390,7 @@ pub const FtRun = struct {
                 // Mirrored runs sample the source bitmap back-to-front.
                 const samp: u32 = if (self.mirrored) dw - 1 - dx else dx;
                 const srcx: u32 = @min(bm.width - 1, @as(u32, @intFromFloat(@floor(@as(f64, @floatFromInt(samp)) / sx))));
-                const v = buf[dy * @as(usize, @intCast(bm.pitch)) + srcx];
+                const v = buf[row_off + srcx];
                 if (v == 0) continue;
                 const a = fill.a * @as(f64, @floatFromInt(v)) / 255.0;
                 const p = c.pixels[@as(usize, @intCast(row * W + col)) * 4 ..][0..4];
